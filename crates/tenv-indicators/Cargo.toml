@@ -10,5 +10,12 @@ tenv-core.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "indicators"
+harness = false
+
 [lints]
 workspace = true

@@ -1,0 +1,132 @@
+//! Benchmarks for session lookups, bucket computation, `resample` and live aggregation.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::hint::black_box;
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use tenv_core::{bucket_for, resample, Bar, BarAggregator, SessionSchedule, Timeframe};
+
+fn start() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap()
+}
+
+/// `count` bars of `step` seconds inside trading hours of `schedule`, a simple zig-zag path.
+fn bars(schedule: &SessionSchedule, step: i64, count: usize) -> Vec<Bar> {
+    let mut out = Vec::with_capacity(count);
+    let mut t = start();
+    let mut p: f64 = 100.0;
+    let mut i = 0u64;
+    while out.len() < count {
+        if schedule.is_trading(t) {
+            let o = p;
+            p += if (i * 7919) % 13 < 6 { 0.25 } else { -0.25 };
+            let (h, l) = (o.max(p) + 0.1, o.min(p) - 0.1);
+            out.push(Bar::new(t, o, h, l, p, 100.0 + (i % 50) as f64));
+            i += 1;
+        }
+        t += Duration::seconds(step);
+    }
+    out
+}
+
+fn bench_session(c: &mut Criterion) {
+    let eq = SessionSchedule::us_equities();
+    let cme = SessionSchedule::cme_equity_futures();
+    let ts: Vec<DateTime<Utc>> = (0..1000)
+        .map(|i| start() + Duration::seconds(i * 3_607))
+        .collect();
+    c.bench_function("session/trading_date x1000", |b| {
+        b.iter(|| {
+            for &t in &ts {
+                black_box(eq.trading_date(black_box(t)));
+            }
+        })
+    });
+    c.bench_function("session/is_trading x1000", |b| {
+        b.iter(|| {
+            for &t in &ts {
+                black_box(cme.is_trading(black_box(t)));
+            }
+        })
+    });
+    for (name, tf) in [
+        ("min1", Timeframe::Min1),
+        ("hour1", Timeframe::Hour1),
+        ("day1", Timeframe::Day1),
+    ] {
+        c.bench_function(&format!("bucket_for/{name} x1000"), |b| {
+            b.iter(|| {
+                for &t in &ts {
+                    black_box(bucket_for(&cme, tf, black_box(t)));
+                }
+            })
+        });
+    }
+}
+
+fn bench_resample(c: &mut Criterion) {
+    let eq = SessionSchedule::us_equities();
+    let sec5 = bars(&eq, 5, 120_000);
+    let min1 = bars(&eq, 60, 100_000);
+    let mut days = Vec::new();
+    for i in 0..9_000 {
+        let d = NaiveDate::from_ymd_opt(2000, 1, 3).unwrap() + Duration::days(i);
+        if eq.trading_day(d).is_some() {
+            let p = 100.0 + (i % 20) as f64;
+            days.push(Bar::new(
+                eq.day_start_utc(d),
+                p,
+                p + 1.0,
+                p - 1.0,
+                p + 0.5,
+                1e6,
+            ));
+        }
+    }
+    let mut g = c.benchmark_group("resample");
+    g.sample_size(20);
+    g.bench_function("sec5->min1 (120k bars)", |b| {
+        b.iter(|| resample(black_box(&sec5), Timeframe::Sec5, Timeframe::Min1, &eq).unwrap())
+    });
+    g.bench_function("min1->min5 (100k bars)", |b| {
+        b.iter(|| resample(black_box(&min1), Timeframe::Min1, Timeframe::Min5, &eq).unwrap())
+    });
+    g.bench_function("min1->hour1 (100k bars)", |b| {
+        b.iter(|| resample(black_box(&min1), Timeframe::Min1, Timeframe::Hour1, &eq).unwrap())
+    });
+    g.bench_function("day1->week1 (~6.4k bars)", |b| {
+        b.iter(|| resample(black_box(&days), Timeframe::Day1, Timeframe::Week1, &eq).unwrap())
+    });
+    g.finish();
+}
+
+fn bench_aggregator(c: &mut Criterion) {
+    let eq = Arc::new(SessionSchedule::us_equities());
+    let sec5 = bars(&eq, 5, 12_000);
+    let mut g = c.benchmark_group("aggregator");
+    g.sample_size(20);
+    // 12k 5s bars, each preceded by its 5 ticks: the live path of one chart.
+    g.bench_function("min1 ticks+bars (12k 5s bars, 60k ticks)", |b| {
+        b.iter_batched(
+            || BarAggregator::new(eq.clone(), Timeframe::Min1),
+            |mut agg| {
+                for bar in &sec5 {
+                    for k in 0..5 {
+                        let t = bar.time + Duration::seconds(k);
+                        black_box(agg.push_tick(t, bar.close, 10.0));
+                    }
+                    black_box(agg.push_bar(bar));
+                }
+                agg
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    g.finish();
+}
+
+criterion_group!(benches, bench_session, bench_resample, bench_aggregator);
+criterion_main!(benches);
