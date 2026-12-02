@@ -190,6 +190,9 @@ impl BackendHandle {
     /// For in-process handles this only sends the command.
     pub fn shutdown(mut self, timeout: Duration) -> Result<(), SpawnError> {
         let _ = self.commands.send(Command::Shutdown);
+        // Pending events are no longer wanted. Closing the channel wakes a backend blocked on a
+        // full channel with `BackendError::Closed`, so it can stop instead of waiting forever.
+        self.events.close();
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
@@ -371,5 +374,37 @@ mod tests {
         assert_eq!(h.drain(3).count(), 3);
         assert_eq!(h.drain(10).count(), 2);
         assert!(h.try_recv().is_none());
+    }
+
+    /// Answers every command with a burst of non-coalescable events, awaiting each send (the
+    /// pattern the mock uses), so it is stuck in `send` while the event channel is full.
+    struct Bursty;
+
+    impl MarketDataBackend for Bursty {
+        async fn run(self, mut ctx: BackendContext) {
+            while let Some(cmd) = ctx.commands.recv().await {
+                if cmd == Command::Shutdown {
+                    break;
+                }
+                for i in 0..64 {
+                    let ev = Event::LineUsage(LineUsage { used: i, limit: 0 });
+                    if ctx.events.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_undrained_events() {
+        let (wake, _) = counter();
+        let h = spawn_backend(Bursty, wake, 4).unwrap();
+        h.send(Command::Connect(Default::default())).unwrap();
+        // Let the backend fill the channel and block; the UI never drains it.
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        h.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }
