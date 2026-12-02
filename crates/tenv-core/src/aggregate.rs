@@ -22,7 +22,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
+};
+use chrono_tz::Tz;
 
 use crate::bar::Bar;
 use crate::session::{
@@ -68,12 +71,45 @@ pub fn bucket_for(schedule: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -
             end: t.checked_add_signed(Duration::seconds(1)).unwrap_or(t),
         };
     }
-    let date = schedule.trading_date(t);
+    bucket_cached(schedule, tf, t, &mut DayStartCache::default())
+}
+
+/// Remembers the last two [`SessionSchedule::day_start_utc`] results. Consecutive buckets of a
+/// sorted series share trading days (and a day's end is the next day's start), so
+/// [`resample`] reuses them instead of repeating the local-to-UTC conversions.
+#[derive(Debug, Clone, Default)]
+struct DayStartCache {
+    entries: [Option<(NaiveDate, DateTime<Utc>)>; 2],
+}
+
+impl DayStartCache {
+    fn get(&mut self, schedule: &SessionSchedule, date: NaiveDate) -> DateTime<Utc> {
+        for (d, t) in self.entries.iter().flatten() {
+            if *d == date {
+                return *t;
+            }
+        }
+        let t = schedule.day_start_utc(date);
+        self.entries = [self.entries[1], Some((date, t))];
+        t
+    }
+}
+
+/// [`bucket_for`] with memoized trading-day starts (same result for any cache contents, as
+/// long as the cache is only used with one schedule).
+fn bucket_cached(
+    schedule: &SessionSchedule,
+    tf: Timeframe,
+    t: DateTime<Utc>,
+    days: &mut DayStartCache,
+) -> Bucket {
+    let local_t = t.with_timezone(&schedule.timezone());
+    let date = schedule.trading_date_of_local(local_t.naive_local());
     let (start, end) = match tf.intraday_seconds() {
         Some(step) => {
-            let day_start = schedule.day_start_utc(date);
-            let day_end = schedule.day_start_utc(add_days(date, 1));
-            let (s, e) = clock_bucket(schedule, t, i64::from(step));
+            let day_start = days.get(schedule, date);
+            let day_end = days.get(schedule, add_days(date, 1));
+            let (s, e) = clock_bucket(&local_t, t, i64::from(step));
             (s.max(day_start), e.min(day_end))
         }
         None => {
@@ -85,7 +121,7 @@ pub fn bucket_for(schedule: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -
                 Timeframe::Month1 => (month_first(date), next_month_first(date)),
                 _ => (date, add_days(date, 1)),
             };
-            (schedule.day_start_utc(first), schedule.day_start_utc(next))
+            (days.get(schedule, first), days.get(schedule, next))
         }
     };
     if start <= t && t < end {
@@ -102,14 +138,15 @@ pub fn bucket_for(schedule: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -
     }
 }
 
-/// The local-clock-aligned bucket of `step` seconds containing `t`, before day clipping.
+/// The local-clock-aligned bucket of `step` seconds containing `t` (`local_t` is `t` in the
+/// schedule's time zone), before day clipping.
 fn clock_bucket(
-    schedule: &SessionSchedule,
+    local_t: &DateTime<Tz>,
     t: DateTime<Utc>,
     step: i64,
 ) -> (DateTime<Utc>, DateTime<Utc>) {
-    let tz = schedule.timezone();
-    let local = t.with_timezone(&tz).naive_local();
+    let tz = local_t.timezone();
+    let local = local_t.naive_local();
     let secs = i64::from(local.time().num_seconds_from_midnight());
     let floor = secs - secs.rem_euclid(step);
     let midnight = local.date().and_time(chrono::NaiveTime::MIN);
@@ -123,7 +160,7 @@ fn clock_bucket(
     // A DST fall-back between `t` and `end` can set the local clock back below the bucket start;
     // the bucket then ends at that transition (the repeated local time starts a new bucket).
     let offset = |x: DateTime<Utc>| x.with_timezone(&tz).offset().fix().local_minus_utc();
-    let off_t = offset(t);
+    let off_t = local_t.offset().fix().local_minus_utc();
     if offset(end) != off_t {
         // Binary search (whole seconds) for the first instant with the new offset.
         let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap_or(t);
@@ -185,6 +222,7 @@ pub fn resample(
     }
     let mut out: Vec<Bar> = Vec::new();
     let mut current: Option<(Bucket, Bar)> = None;
+    let mut days = DayStartCache::default();
     for (index, bar) in bars.iter().enumerate() {
         if !bar.is_valid() {
             return Err(AggregateError::InvalidBar { index });
@@ -198,7 +236,7 @@ pub fn resample(
                 if let Some((_, done)) = current.take() {
                     out.push(done);
                 }
-                let bucket = bucket_for(schedule, target, bar.time);
+                let bucket = bucket_cached(schedule, target, bar.time, &mut days);
                 let mut first = *bar;
                 first.time = bucket.start;
                 current = Some((bucket, first));
@@ -519,6 +557,62 @@ mod tests {
         let m = bucket_for(&s, Timeframe::Month1, utc(2026, 6, 30, 23, 0, 0));
         assert_eq!(m.start, utc(2026, 6, 30, 22, 0, 0));
         assert_eq!(m.end, utc(2026, 7, 31, 22, 0, 0));
+    }
+
+    #[test]
+    fn resample_matches_uncached_bucket_for() {
+        // `resample` memoizes day starts; it must group exactly like per-bar `bucket_for`,
+        // including across DST changes (New York and Lord Howe's 30-minute shift).
+        let tmpl = SessionSchedule::always_open().template().clone();
+        let schedules = [
+            SessionSchedule::us_equities(),
+            SessionSchedule::cme_equity_futures(),
+            SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl.clone()).unwrap(),
+            SessionSchedule::new("lh24", chrono_tz::Australia::Lord_Howe, tmpl).unwrap(),
+        ];
+        let starts = [
+            utc(2026, 3, 6, 0, 0, 0),
+            utc(2026, 4, 3, 0, 0, 0),
+            utc(2026, 10, 2, 0, 0, 0),
+            utc(2026, 10, 30, 0, 0, 0),
+        ];
+        for s in &schedules {
+            for start in starts {
+                let bars: Vec<Bar> = (0..(4 * 24 * 60 / 7))
+                    .map(|i| bar5(start + Duration::minutes(7 * i), 1.0, 2.0, 0.5, 1.5, 1.0))
+                    .collect();
+                for tf in [
+                    Timeframe::Min15,
+                    Timeframe::Min30,
+                    Timeframe::Hour1,
+                    Timeframe::Hour4,
+                    Timeframe::Day1,
+                    Timeframe::Week1,
+                    Timeframe::Month1,
+                ] {
+                    let mut expected: Vec<Bar> = Vec::new();
+                    let mut last: Option<Bucket> = None;
+                    for b in &bars {
+                        match last {
+                            Some(k) if k.contains(b.time) => {
+                                if let Some(e) = expected.last_mut() {
+                                    e.merge(b);
+                                }
+                            }
+                            _ => {
+                                let k = bucket_for(s, tf, b.time);
+                                let mut first = *b;
+                                first.time = k.start;
+                                expected.push(first);
+                                last = Some(k);
+                            }
+                        }
+                    }
+                    let got = resample(&bars, Timeframe::Min1, tf, s).unwrap();
+                    assert_eq!(got, expected, "{} {tf} from {start}", s.name());
+                }
+            }
+        }
     }
 
     #[test]

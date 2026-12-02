@@ -269,7 +269,12 @@ impl SessionSchedule {
     /// Timestamps outside the supported range ([`is_supported_time`]) are clamped into it.
     pub fn trading_date(&self, t: DateTime<Utc>) -> NaiveDate {
         let t = clamp_supported(t);
-        let local = t.with_timezone(&self.timezone).naive_local();
+        self.trading_date_of_local(t.with_timezone(&self.timezone).naive_local())
+    }
+
+    /// [`trading_date`](Self::trading_date) for a time already converted to this schedule's
+    /// local wall-clock time.
+    pub(crate) fn trading_date_of_local(&self, local: NaiveDateTime) -> NaiveDate {
         let start = self.template.day_start;
         let base = add_days(local.date(), -i64::from(start.day_offset));
         if local.time() >= start.time {
