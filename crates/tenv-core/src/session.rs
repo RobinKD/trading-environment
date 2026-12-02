@@ -32,6 +32,12 @@ pub const MAX_IB_HOURS_LEN: usize = 32 * 1024;
 pub const MAX_IB_HOURS_ENTRIES: usize = 1024;
 /// Maximum length in days of one interval in an IB trading-hours string.
 pub const MAX_IB_SPAN_DAYS: i64 = 7;
+/// First local calendar year accepted in IB trading-hours intervals (matches
+/// [`MIN_SUPPORTED_TIMESTAMP`]).
+const IB_MIN_YEAR: i16 = 1900;
+/// Last local calendar year accepted in IB trading-hours intervals (matches
+/// [`MAX_SUPPORTED_TIMESTAMP`]).
+const IB_MAX_YEAR: i16 = 2199;
 
 /// Earliest timestamp (Unix seconds, 1900-01-01T00:00:00Z) that session and aggregation code
 /// treats as real market data.
@@ -789,6 +795,13 @@ fn parse_ib_hours(text: &str) -> Result<Vec<IbEntry>, SessionError> {
         let (a, b) = entry.split_once('-').ok_or_else(bad)?;
         let parse = |s: &str| parse_ib_datetime(s).ok_or_else(bad);
         let (start, end) = (parse(a)?, parse(b)?);
+        // Spans outside the supported calendar range would be filed under a clamped trading
+        // date (see `trading_date`) and stretch that day over centuries.
+        if !(IB_MIN_YEAR..=IB_MAX_YEAR).contains(&start.year())
+            || !(IB_MIN_YEAR..=IB_MAX_YEAR).contains(&end.year())
+        {
+            return Err(bad());
+        }
         // A session is at most a day or two long; a longer span would become one trading day
         // covering months or centuries, and consumers iterating its minutes would hang.
         let max_span = SignedDuration::from_secs(MAX_IB_SPAN_DAYS * SECS_PER_DAY);
@@ -1057,6 +1070,47 @@ mod tests {
         assert!(s.overrides().is_empty());
         // Overnight sessions (FX, futures) are still accepted.
         assert_eq!(s.apply_ib_hours("20261123:1715-20261124:1700", ""), Ok(1));
+    }
+
+    #[test]
+    fn ib_hours_rejects_spans_outside_supported_range() {
+        let mut s = SessionSchedule::us_equities();
+        // A short span in year 9999 would be filed under the clamped trading date 2199-12-31,
+        // whose TradingDay would then end in 9999 (a day lasting millennia).
+        for bad in [
+            "99991230:0900-99991230:1600",
+            "00010101:0930-00010101:1600",
+            "18991231:0930-18991231:1600",
+            "22000101:0930-22000101:1600",
+            "21991231:2300-22000101:0100",
+        ] {
+            assert!(
+                matches!(
+                    s.apply_ib_hours(bad, ""),
+                    Err(SessionError::InvalidIbHours(_))
+                ),
+                "{bad}"
+            );
+            assert!(
+                matches!(
+                    s.apply_ib_hours("", bad),
+                    Err(SessionError::InvalidIbHours(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert!(s.overrides().is_empty());
+        assert!(s
+            .trading_day(date(2199, 12, 31))
+            .is_some_and(|d| { d.end.duration_since(d.start) <= SignedDuration::from_hours(48) }));
+        // The edges of the supported calendar range are still accepted.
+        assert_eq!(
+            s.apply_ib_hours(
+                "19000102:0930-19000102:1600;21991230:0930-21991230:1600",
+                ""
+            ),
+            Ok(2)
+        );
     }
 
     #[test]
