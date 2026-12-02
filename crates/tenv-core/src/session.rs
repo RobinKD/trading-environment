@@ -697,8 +697,12 @@ pub fn resolve_local(tz: Tz, local: NaiveDateTime) -> DateTime<Utc> {
         LocalResult::None => {
             // Gaps are at most a few hours; walk forward minute by minute (bounded).
             let mut probe = local;
+            // Near the representable limit there is no valid instant; stop instead of overflowing.
             for _ in 0..(4 * 60) {
-                probe += Duration::minutes(1);
+                let Some(next) = probe.checked_add_signed(Duration::minutes(1)) else {
+                    break;
+                };
+                probe = next;
                 if let Some(t) = tz.from_local_datetime(&probe).earliest() {
                     return t.with_timezone(&Utc);
                 }
@@ -1045,6 +1049,34 @@ mod tests {
                 end: utc(2026, 11, 27, 18, 0)
             }]
         );
+    }
+
+    #[test]
+    fn calendar_lookups_on_extreme_dates_do_not_panic() {
+        // RTH ending late in the evening: near NaiveDate::MAX the local time has no UTC
+        // equivalent, which used to overflow the DST-gap walk in `resolve_local`.
+        let mut tmpl = SessionSchedule::always_open().template().clone();
+        tmpl.regular = vec![LocalSpan::new(
+            DayTime::new(0, 9, 30),
+            DayTime::new(0, 23, 0),
+        )];
+        tmpl.trading = tmpl.regular.clone();
+        let late = SessionSchedule::new("late", chrono_tz::America::New_York, tmpl).unwrap();
+        for s in [
+            late,
+            SessionSchedule::us_equities(),
+            SessionSchedule::cme_equity_futures(),
+        ] {
+            for d in [NaiveDate::MIN, NaiveDate::MAX] {
+                let _ = s.regular_spans(d);
+                let _ = s.trading_day(d);
+                let _ = s.day_start_utc(d);
+            }
+        }
+        for local in [NaiveDateTime::MIN, NaiveDateTime::MAX] {
+            let _ = resolve_local(chrono_tz::America::New_York, local);
+            let _ = resolve_local(chrono_tz::Asia::Tokyo, local);
+        }
     }
 
     #[test]
