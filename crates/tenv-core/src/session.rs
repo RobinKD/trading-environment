@@ -284,6 +284,16 @@ impl SessionSchedule {
         self.template.trading_weekdays[date.weekday().num_days_from_monday() as usize]
     }
 
+    /// Whether trading date `date` has a session; same as `trading_day(date).is_some()` but
+    /// without any time-zone conversions.
+    pub fn has_session(&self, date: NaiveDate) -> bool {
+        match self.overrides.get(&date) {
+            Some(DayOverride::Closed) => false,
+            Some(DayOverride::Hours { .. }) => true,
+            None => self.template_trades_on(date),
+        }
+    }
+
     /// The UTC layout of trading date `date`, or `None` if there is no session (weekend or
     /// holiday).
     pub fn trading_day(&self, date: NaiveDate) -> Option<TradingDay> {
@@ -832,6 +842,35 @@ mod tests {
         // 01:30 on 2026-11-01 happens twice -> earlier (EDT) = 05:30 UTC.
         let amb = date(2026, 11, 1).and_hms_opt(1, 30, 0).unwrap();
         assert_eq!(resolve_local(ny, amb), utc(2026, 11, 1, 5, 30));
+    }
+
+    #[test]
+    fn has_session_matches_trading_day() {
+        let mut eq = SessionSchedule::us_equities();
+        eq.set_override(date(2026, 7, 3), DayOverride::Closed);
+        eq.set_override(
+            date(2026, 7, 4), // a Saturday opened by an override
+            DayOverride::Hours {
+                trading: vec![],
+                regular: vec![],
+            },
+        );
+        for s in [
+            eq,
+            SessionSchedule::cme_equity_futures(),
+            SessionSchedule::always_open(),
+        ] {
+            let mut d = date(2025, 12, 25);
+            while d < date(2027, 1, 10) {
+                assert_eq!(
+                    s.has_session(d),
+                    s.trading_day(d).is_some(),
+                    "{} {d}",
+                    s.name
+                );
+                d = d.succ_opt().unwrap();
+            }
+        }
     }
 
     #[test]

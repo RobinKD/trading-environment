@@ -109,7 +109,7 @@ impl PathGen {
             None => epoch(),
         };
         while d <= until {
-            if inst.schedule.trading_day(d).is_some() {
+            if inst.schedule.has_session(d) {
                 let prev = s.level.last().copied().unwrap_or(0.0);
                 let sigma = s.variance.sqrt();
                 let mut rng = Rng::new(seed_of(&[
