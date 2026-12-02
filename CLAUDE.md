@@ -82,26 +82,29 @@ crates/
 
 ## Multi-agent workflow (mandatory for every task that changes code)
 
-The main session is the **Integrator**. It is the only agent that talks to the owner, because subagents cannot ask the user questions. Every code-changing task runs through at least these four agents:
+The main session is the **Integrator**. It is the only agent that talks to the owner, because subagents cannot ask the user questions. Every code-changing task runs through at least these five agents:
 
 | # | Agent | Defined in | Role |
 |---|---|---|---|
 | 1 | Implementer | `.claude/agents/implementer.md` | Implements the functionality as well as possible, with tests |
 | 2 | Security reviewer | `.claude/agents/security-reviewer.md` | Looks for exploitable vulnerabilities in the change and patches them |
 | 3 | Performance optimizer | `.claude/agents/performance-optimizer.md` | Finds operations that can be made faster and optimizes them, with measurements |
-| 4 | Integrator | main session (this file) | Chooses the final version, asks the owner questions, gets approval |
+| 4 | Regression tester | `.claude/agents/regression-tester.md` | After integration, checks that no functionality disappeared and no behaviour changed unintentionally |
+| 5 | Integrator | main session (this file) | Chooses the final version, asks the owner questions, gets approval |
 
 Steps:
 1. **Scope.** The Integrator restates the task, splits it into steps small enough to review, and asks the owner about anything ambiguous before work starts.
 2. **Implement.** Launch the Implementer (worktree isolation) with a precise brief. Commit its result on a local branch.
 3. **Review in parallel.** Launch the Security reviewer and the Performance optimizer at the same time, each in its own worktree based on the Implementer's commit. Each returns separate, self-contained commits, one per finding, with rationale (and benchmark numbers for performance).
 4. **Integrate.** The Integrator reads all three results, checks every proposed patch, resolves conflicts (security wins over speed; correctness wins over both), and assembles the candidate on a local branch. Run `cargo fmt`, `clippy` and the full test suite on it.
-5. **Approval.** Before pushing anything, the Integrator reports to the owner:
+5. **Regression check.** Launch the Regression tester (worktree isolation) with the baseline (the last approved state, normally `origin/claude/dev`), the candidate commit, and the list of behaviour changes the owner asked for. It compares the two and adds golden tests for important behaviour that has none. If it finds a regression, the Integrator fixes it (through the Implementer for anything beyond a trivial fix), re-runs the affected reviews, and repeats this step.
+6. **Approval.** Before pushing anything, the Integrator reports to the owner:
    - what was implemented and how to try it,
    - each security and performance change, marked **accepted** or **rejected**, with the reason,
+   - the Regression tester's verdict and any intended behaviour changes it confirmed,
    - open questions and anything the owner must verify on his machine (TWS, visuals).
    Wait for the owner's explicit approval (or requested changes). Do not push unapproved work.
-6. **Push.** After approval, commit to `claude/dev`, push, and offer to open a pull request from `claude/dev` to `main`.
+7. **Push.** After approval, commit to `claude/dev`, push, and offer to open a pull request from `claude/dev` to `main`.
 
 ## Working rules
 - Work milestone by milestone, in small, reviewable commits. Check in with the owner before changing an agreed decision above.
