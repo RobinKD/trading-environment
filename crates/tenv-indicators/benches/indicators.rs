@@ -5,17 +5,25 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use criterion::{criterion_group, criterion_main, Criterion};
+use jiff::{SignedDuration, Timestamp};
 use tenv_core::{Bar, SessionSchedule};
 use tenv_indicators::{Atr, Bollinger, Ema, Indicator, Macd, Rsi, Sma, Stochastic, Vwap};
+
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+    jiff::civil::date(y, mo, d)
+        .at(h, mi, s, 0)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+}
 
 const N: usize = 100_000;
 
 /// `N` one-minute bars inside US-equity trading hours, a deterministic wobbly path.
 fn bars(schedule: &SessionSchedule) -> Vec<Bar> {
     let mut out = Vec::with_capacity(N);
-    let mut t: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+    let mut t: Timestamp = utc(2026, 1, 5, 0, 0, 0);
     let mut p: f64 = 5000.0;
     let mut i = 0u64;
     while out.len() < N {
@@ -26,7 +34,7 @@ fn bars(schedule: &SessionSchedule) -> Vec<Bar> {
             out.push(Bar::new(t, o, h, l, p, 1000.0 + (i % 97) as f64));
             i += 1;
         }
-        t += Duration::minutes(1);
+        t += SignedDuration::from_mins(1);
     }
     out
 }

@@ -5,14 +5,23 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use tenv_core::{
     bucket_for, resample, Bar, BarAggregator, SessionMode, SessionSchedule, Timeframe,
 };
 
-fn start() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap()
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+    jiff::civil::date(y, mo, d)
+        .at(h, mi, s, 0)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+}
+
+fn start() -> Timestamp {
+    utc(2026, 1, 5, 0, 0, 0)
 }
 
 /// `count` bars of `step` seconds inside trading hours of `schedule`, a simple zig-zag path.
@@ -25,7 +34,7 @@ fn rth_bars(schedule: &SessionSchedule, step: i64, count: usize) -> Vec<Bar> {
     bars_where(step, count, |t| schedule.is_regular_hours(t))
 }
 
-fn bars_where(step: i64, count: usize, keep: impl Fn(DateTime<Utc>) -> bool) -> Vec<Bar> {
+fn bars_where(step: i64, count: usize, keep: impl Fn(Timestamp) -> bool) -> Vec<Bar> {
     let mut out = Vec::with_capacity(count);
     let mut t = start();
     let mut p: f64 = 100.0;
@@ -38,7 +47,7 @@ fn bars_where(step: i64, count: usize, keep: impl Fn(DateTime<Utc>) -> bool) -> 
             out.push(Bar::new(t, o, h, l, p, 100.0 + (i % 50) as f64));
             i += 1;
         }
-        t += Duration::seconds(step);
+        t += SignedDuration::from_secs(step);
     }
     out
 }
@@ -46,8 +55,8 @@ fn bars_where(step: i64, count: usize, keep: impl Fn(DateTime<Utc>) -> bool) -> 
 fn bench_session(c: &mut Criterion) {
     let eq = SessionSchedule::us_equities();
     let cme = SessionSchedule::cme_equity_futures();
-    let ts: Vec<DateTime<Utc>> = (0..1000)
-        .map(|i| start() + Duration::seconds(i * 3_607))
+    let ts: Vec<Timestamp> = (0..1000)
+        .map(|i| start() + SignedDuration::from_secs(i * 3_607))
         .collect();
     c.bench_function("session/trading_date x1000", |b| {
         b.iter(|| {
@@ -94,7 +103,7 @@ fn bench_resample(c: &mut Criterion) {
     let min1 = bars(&eq, 60, 100_000);
     let mut days = Vec::new();
     for i in 0..9_000 {
-        let d = NaiveDate::from_ymd_opt(2000, 1, 3).unwrap() + Duration::days(i);
+        let d = tenv_core::time::add_days(Date::new(2000, 1, 3).unwrap(), i);
         if eq.trading_day(d).is_some() {
             let p = 100.0 + (i % 20) as f64;
             days.push(Bar::new(
@@ -185,7 +194,7 @@ fn bench_aggregator(c: &mut Criterion) {
             |mut agg| {
                 for bar in &sec5 {
                     for k in 0..5 {
-                        let t = bar.time + Duration::seconds(k);
+                        let t = bar.time + SignedDuration::from_secs(k);
                         black_box(agg.push_tick(t, bar.close, 10.0));
                     }
                     black_box(agg.push_bar(bar));
@@ -202,7 +211,7 @@ fn bench_aggregator(c: &mut Criterion) {
             |mut agg| {
                 for bar in &rth_sec5 {
                     for k in 0..5 {
-                        let t = bar.time + Duration::seconds(k);
+                        let t = bar.time + SignedDuration::from_secs(k);
                         black_box(agg.push_tick(t, bar.close, 10.0));
                     }
                     black_box(agg.push_bar(bar));

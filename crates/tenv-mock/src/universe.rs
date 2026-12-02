@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 use tenv_core::{ContractDescription, ContractRef, SecType, SessionSchedule};
 
 /// Maximum accepted search pattern length.
@@ -281,8 +281,11 @@ enum MonthRule {
 const MONTH_CODES: [char; 12] = ['F', 'G', 'H', 'J', 'K', 'M', 'N', 'Q', 'U', 'V', 'X', 'Z'];
 
 /// Approximate front contract month (year, month) for `today` (ignores exact roll dates).
-fn front_month(today: NaiveDate, rule: MonthRule) -> (i32, u32) {
-    let (mut y, mut m) = (today.year(), today.month());
+fn front_month(today: Date, rule: MonthRule) -> (i32, u32) {
+    let (mut y, mut m) = (
+        i32::from(today.year()),
+        u32::try_from(today.month()).unwrap_or(1),
+    );
     let roll_day = match rule {
         MonthRule::Quarterly => 15,
         MonthRule::Monthly | MonthRule::EvenMonths => 20,
@@ -314,7 +317,7 @@ impl Universe {
     /// The standard mock universe: 13 stocks/ETFs, 4 futures (front month + CONTFUT each) and
     /// 3 indices. Futures front months are derived from `today`. With `always_open`, every
     /// instrument trades 24×7 (handy for UI work on weekends).
-    pub fn standard(today: NaiveDate, always_open: bool) -> Self {
+    pub fn standard(today: Date, always_open: bool) -> Self {
         let sched = |c: &ContractRef| {
             Arc::new(if always_open {
                 SessionSchedule::always_open()
@@ -442,7 +445,7 @@ mod tests {
     use super::*;
 
     fn universe() -> Universe {
-        Universe::standard(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(), false)
+        Universe::standard(Date::new(2026, 12, 2).unwrap(), false)
     }
 
     #[test]
@@ -464,7 +467,7 @@ mod tests {
 
     #[test]
     fn front_months() {
-        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        let d = |y, m, dd| Date::new(y, m, dd).unwrap();
         assert_eq!(
             front_month(d(2026, 12, 2), MonthRule::Quarterly),
             (2026, 12)

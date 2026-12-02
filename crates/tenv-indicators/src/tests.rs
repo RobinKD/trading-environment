@@ -2,24 +2,34 @@
 //! and edge cases.
 
 use super::*;
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
+fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+    jiff::civil::date(y, mo, d)
+        .at(h, mi, s, 0)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+}
+
+fn t0() -> Timestamp {
     // Tuesday 2026-06-16 09:30 EDT.
-    Utc.with_ymd_and_hms(2026, 6, 16, 13, 30, 0).unwrap()
+    utc(2026, 6, 16, 13, 30, 0)
 }
 
 fn closes(xs: &[f64]) -> Vec<Bar> {
     xs.iter()
         .enumerate()
-        .map(|(i, &c)| Bar::new(t0() + Duration::minutes(i as i64), c, c, c, c, 1.0))
+        .map(|(i, &c)| Bar::new(t0() + SignedDuration::from_mins(i as i64), c, c, c, c, 1.0))
         .collect()
 }
 
 fn hlc(rows: &[(f64, f64, f64)]) -> Vec<Bar> {
     rows.iter()
         .enumerate()
-        .map(|(i, &(h, l, c))| Bar::new(t0() + Duration::minutes(i as i64), c, h, l, c, 1.0))
+        .map(|(i, &(h, l, c))| {
+            Bar::new(t0() + SignedDuration::from_mins(i as i64), c, h, l, c, 1.0)
+        })
         .collect()
 }
 
@@ -41,7 +51,7 @@ fn random_bars(n: usize, seed: u64) -> Vec<Bar> {
             let h = o.max(c) * (1.0 + next() * 0.005);
             let l = o.min(c) * (1.0 - next() * 0.005);
             let v = (next() * 1000.0).floor();
-            Bar::new(t0() + Duration::minutes(i as i64), o, h, l, c, v)
+            Bar::new(t0() + SignedDuration::from_mins(i as i64), o, h, l, c, v)
         })
         .collect()
 }
@@ -379,11 +389,18 @@ fn volume_ma_averages_volume() {
 #[test]
 fn vwap_is_session_anchored() {
     let sched = Arc::new(SessionSchedule::us_equities());
-    let day1 = Utc.with_ymd_and_hms(2026, 6, 16, 14, 0, 0).unwrap();
-    let day2 = Utc.with_ymd_and_hms(2026, 6, 17, 8, 0, 0).unwrap(); // 04:00 EDT: new day
+    let day1 = utc(2026, 6, 16, 14, 0, 0);
+    let day2 = utc(2026, 6, 17, 8, 0, 0); // 04:00 EDT: new day
     let bars = [
         Bar::new(day1, 10.0, 12.0, 9.0, 11.0, 100.0), // tp 32/3
-        Bar::new(day1 + Duration::minutes(1), 11.0, 13.0, 11.0, 12.0, 300.0), // tp 12
+        Bar::new(
+            day1 + SignedDuration::from_mins(1),
+            11.0,
+            13.0,
+            11.0,
+            12.0,
+            300.0,
+        ), // tp 12
         Bar::new(day2, 20.0, 21.0, 19.0, 20.0, 50.0), // tp 20, reset
     ];
     let out = check_preview_semantics(Vwap::new(sched.clone()), &bars);
@@ -398,14 +415,7 @@ fn vwap_is_session_anchored() {
     // 03:59 EDT still belongs to the previous trading day.
     let mut v = Vwap::new(sched);
     v.update(&bars[0]);
-    let late = Bar::new(
-        Utc.with_ymd_and_hms(2026, 6, 17, 7, 59, 0).unwrap(),
-        12.0,
-        12.0,
-        12.0,
-        12.0,
-        100.0,
-    );
+    let late = Bar::new(utc(2026, 6, 17, 7, 59, 0), 12.0, 12.0, 12.0, 12.0, 100.0);
     assert_close(
         v.update(&late).unwrap(),
         (32.0 / 3.0 + 12.0) / 2.0,
@@ -420,7 +430,7 @@ fn vwap_anchors_futures_session_at_previous_evening() {
     let mut v = Vwap::new(sched);
     // Monday 15:00 CDT, then Monday 17:00 CDT (= Tuesday's session): reset.
     v.update(&Bar::new(
-        Utc.with_ymd_and_hms(2026, 6, 15, 20, 0, 0).unwrap(),
+        utc(2026, 6, 15, 20, 0, 0),
         1.0,
         1.0,
         1.0,
@@ -428,7 +438,7 @@ fn vwap_anchors_futures_session_at_previous_evening() {
         1.0,
     ));
     let out = v.update(&Bar::new(
-        Utc.with_ymd_and_hms(2026, 6, 15, 22, 0, 0).unwrap(),
+        utc(2026, 6, 15, 22, 0, 0),
         5.0,
         5.0,
         5.0,
@@ -577,7 +587,7 @@ fn long_run_has_no_drift() {
     let bars: Vec<Bar> = (0..n)
         .map(|i| {
             let c = 4000.0 + ((i * 37) % 101) as f64 * 0.25;
-            Bar::new(t0() + Duration::seconds(i as i64), c, c, c, c, 1.0)
+            Bar::new(t0() + SignedDuration::from_secs(i as i64), c, c, c, c, 1.0)
         })
         .collect();
     let mut sma = Sma::new(50).unwrap();

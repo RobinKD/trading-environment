@@ -23,5 +23,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Dates and times use [`jiff`](https://docs.rs/jiff). Exchange time zones are looked up by IANA
+name in the system time-zone database (`/usr/share/zoneinfo`, package `tzdata` on Linux), so OS
+updates of DST rules apply without a rebuild; a copy of the database compiled into the binary is
+the fallback when the system one is missing or lacks a zone.
+
 The tests need neither TWS nor a display: anything that would talk to TWS runs against
 `tenv-mock`, with Tokio's paused clock so simulated market time passes instantly.

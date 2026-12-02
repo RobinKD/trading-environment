@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use tenv_core::time::{floor_second, floor_to};
 use tenv_core::{
     bucket_for, resample, Acquire, BackendContext, BackendError, BackendKind, Bar, BarAggregator,
     BarUpdate, Command, ConnectionState, ContractRef, DataKind, Event, EventSink, HistoryRange,
@@ -21,7 +24,7 @@ pub struct MockConfig {
     /// Seed of all generated data. Same seed => same history and live data.
     pub seed: u64,
     /// Simulated time at start-up; `None` = the current wall-clock time.
-    pub start_time: Option<DateTime<Utc>>,
+    pub start_time: Option<Timestamp>,
     /// Simulated seconds per real second (1.0 = real time). Must be in `(0, 10000]`.
     pub speed: f64,
     /// Symbols without a real-time entitlement: they get delayed data
@@ -34,7 +37,7 @@ pub struct MockConfig {
     /// Trade every instrument 24×7 (useful for UI work outside market hours).
     pub always_open: bool,
     /// Lag of delayed data.
-    pub delay: Duration,
+    pub delay: SignedDuration,
     /// Maximum bars per history response (newest kept).
     pub max_history_bars: usize,
 }
@@ -49,7 +52,7 @@ impl Default for MockConfig {
             line_limit: DEFAULT_LINE_LIMIT,
             response_latency: std::time::Duration::from_millis(50),
             always_open: false,
-            delay: Duration::minutes(15),
+            delay: SignedDuration::from_mins(15),
             max_history_bars: 100_000,
         }
     }
@@ -80,7 +83,7 @@ impl MockBackend {
         if config.max_history_bars == 0 {
             return Err(MockError::InvalidMaxBars);
         }
-        if config.delay < Duration::zero() {
+        if config.delay < SignedDuration::ZERO {
             return Err(MockError::InvalidDelay);
         }
         Ok(Self { config })
@@ -96,15 +99,17 @@ impl MarketDataBackend for MockBackend {
 /// Simulated clock driven by Tokio time (so tests can use a paused clock).
 #[derive(Debug, Clone, Copy)]
 struct SimClock {
-    origin: DateTime<Utc>,
+    origin: Timestamp,
     started: tokio::time::Instant,
     speed: f64,
 }
 
 impl SimClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         let ms = self.started.elapsed().as_secs_f64() * self.speed * 1000.0;
-        self.origin + Duration::milliseconds(ms as i64)
+        self.origin
+            .checked_add(SignedDuration::from_millis(ms as i64))
+            .unwrap_or(Timestamp::MAX)
     }
 }
 
@@ -117,9 +122,9 @@ struct Line {
     entitled: bool,
     mdt: MarketDataType,
     quote: Quote,
-    quote_date: Option<NaiveDate>,
+    quote_date: Option<Date>,
     /// Cached 5s split of the last minute used.
-    split: Option<(DateTime<Utc>, [Bar; 12])>,
+    split: Option<(Timestamp, [Bar; 12])>,
 }
 
 #[derive(Debug)]
@@ -132,7 +137,7 @@ enum Sub {
 }
 
 /// Bars plus the covered `[start, end)` range.
-type HistoryResponse = (Vec<Bar>, DateTime<Utc>, DateTime<Utc>);
+type HistoryResponse = (Vec<Bar>, Timestamp, Timestamp);
 
 #[derive(Debug)]
 struct Pending {
@@ -167,19 +172,18 @@ fn effective_mdt(pref: MarketDataType, entitled: bool, trading: bool) -> MarketD
     }
 }
 
-fn slot_floor(t: DateTime<Utc>) -> DateTime<Utc> {
-    let s = t.timestamp().div_euclid(5) * 5;
-    DateTime::from_timestamp(s, 0).unwrap_or(t)
+fn slot_floor(t: Timestamp) -> Timestamp {
+    floor_to(t, 5)
 }
 
-fn max_span(tf: Timeframe) -> Duration {
+fn max_span(tf: Timeframe) -> SignedDuration {
     match tf {
-        Timeframe::Sec5 => Duration::days(2),
+        Timeframe::Sec5 => SignedDuration::from_hours(24 * 2),
         Timeframe::Min1 | Timeframe::Min2 | Timeframe::Min3 | Timeframe::Min5 => {
-            Duration::days(400)
+            SignedDuration::from_hours(24 * 400)
         }
-        tf if tf.is_intraday() => Duration::days(800),
-        _ => Duration::days(366 * 100),
+        tf if tf.is_intraday() => SignedDuration::from_hours(24 * 800),
+        _ => SignedDuration::from_hours(24 * 366 * 100),
     }
 }
 
@@ -189,8 +193,9 @@ fn invalid(msg: impl Into<String>) -> BackendError {
 
 impl Engine {
     fn new(cfg: MockConfig) -> Self {
-        let origin = cfg.start_time.unwrap_or_else(Utc::now);
-        let universe = Universe::standard(origin.date_naive(), cfg.always_open);
+        let origin = cfg.start_time.unwrap_or_else(Timestamp::now);
+        let universe =
+            Universe::standard(TimeZone::UTC.to_datetime(origin).date(), cfg.always_open);
         Self {
             clock: SimClock {
                 origin,
@@ -355,7 +360,7 @@ impl Engine {
     }
 
     /// Data time of a line at simulated time `now` (delayed lines lag).
-    fn data_time(&self, entitled: bool, now: DateTime<Utc>) -> DateTime<Utc> {
+    fn data_time(&self, entitled: bool, now: Timestamp) -> Timestamp {
         if entitled {
             now
         } else {
@@ -484,11 +489,11 @@ impl Engine {
     }
 
     /// Builds the initial quote (last trade, day stats) at data time `te`.
-    fn init_quote(&mut self, line: &mut Line, inst: &Instrument, te: DateTime<Utc>) {
+    fn init_quote(&mut self, line: &mut Line, inst: &Instrument, te: Timestamp) {
         let idx = line.inst;
         let mut q = Quote::default();
         if let Some((t, price)) = self.gen.last_price_before(idx, inst, te) {
-            let date = inst.schedule.trading_date(t - Duration::seconds(1));
+            let date = inst.schedule.trading_date(t - SignedDuration::from_secs(1));
             q.last = Some(price);
             q.last_time = Some(t);
             q.prev_close = self.gen.prev_close(idx, inst, date);
@@ -496,7 +501,7 @@ impl Engine {
                 let done: Vec<&Bar> = day
                     .bars
                     .iter()
-                    .filter(|b| b.time + Duration::minutes(1) <= te)
+                    .filter(|b| b.time + SignedDuration::from_mins(1) <= te)
                     .collect();
                 q.open = done.first().map(|b| b.open);
                 q.high = done.iter().map(|b| b.high).reduce(f64::max);
@@ -516,7 +521,7 @@ impl Engine {
         idx: usize,
         inst: &Instrument,
         tf: Timeframe,
-        te: DateTime<Utc>,
+        te: Timestamp,
         regular_only: bool,
     ) -> BarAggregator {
         let mode = SessionMode::from_regular_hours_only(regular_only);
@@ -538,12 +543,12 @@ impl Engine {
     }
 
     /// The 5-second bar of `inst` starting at `slot` (which must be inside a session).
-    fn five_sec_bar(&mut self, key: &LineKey, slot: DateTime<Utc>) -> Option<Bar> {
+    fn five_sec_bar(&mut self, key: &LineKey, slot: Timestamp) -> Option<Bar> {
         let line = self.lines.get(key)?;
         let idx = line.inst;
-        let minute_secs = slot.timestamp().div_euclid(60) * 60;
-        let minute = DateTime::from_timestamp(minute_secs, 0)?;
-        let k = ((slot.timestamp() - minute_secs) / 5) as usize;
+        let minute_secs = floor_second(slot).div_euclid(60) * 60;
+        let minute = Timestamp::from_second(minute_secs).ok()?;
+        let k = ((floor_second(slot) - minute_secs) / 5) as usize;
         if let Some((m, split)) = &line.split {
             if *m == minute {
                 return split.get(k).copied();
@@ -562,7 +567,7 @@ impl Engine {
         bar
     }
 
-    fn refresh_mdt(&mut self, now: DateTime<Utc>) -> Vec<Event> {
+    fn refresh_mdt(&mut self, now: Timestamp) -> Vec<Event> {
         let mut out = Vec::new();
         let keys: Vec<LineKey> = self.lines.keys().cloned().collect();
         for key in keys {
@@ -591,7 +596,7 @@ impl Engine {
 
     fn on_tick(&mut self) -> Vec<Event> {
         let now = self.clock.now();
-        let sec = now.timestamp();
+        let sec = floor_second(now);
         if !self.connected {
             self.last_second = Some(sec);
             return Vec::new();
@@ -603,7 +608,7 @@ impl Engine {
         self.last_second = Some(sec);
         let mut out = Vec::new();
         for s in start..=sec {
-            if let Some(t) = DateTime::from_timestamp(s, 0) {
+            if let Ok(t) = Timestamp::from_second(s) {
                 self.process_second(t, &mut out);
             }
         }
@@ -611,7 +616,7 @@ impl Engine {
     }
 
     /// Advances every open line to simulated second `t`.
-    fn process_second(&mut self, t: DateTime<Utc>, out: &mut Vec<Event>) {
+    fn process_second(&mut self, t: Timestamp, out: &mut Vec<Event>) {
         out.extend(self.refresh_mdt(t));
         let keys: Vec<LineKey> = self.lines.keys().cloned().collect();
         for key in keys {
@@ -623,7 +628,7 @@ impl Engine {
             };
             let te = self.data_time(line.entitled, t);
             let slot = slot_floor(te);
-            let k = (te - slot).num_seconds();
+            let k = (te - slot).as_secs();
             let subscribers: Vec<RequestId> = self
                 .registry
                 .subscribers(&key)
@@ -632,7 +637,7 @@ impl Engine {
                 .collect();
             // Completed 5s bar of the previous slot (delivered after it ends, like IB).
             if key.kind == DataKind::RealTimeBars && k == 0 {
-                let prev = slot - Duration::seconds(5);
+                let prev = slot - SignedDuration::from_secs(5);
                 if inst.schedule.is_trading(prev) {
                     if let Some(bar) = self.five_sec_bar(&key, prev) {
                         let rth = inst.schedule.is_regular_hours(prev);
@@ -697,7 +702,7 @@ impl Engine {
         &mut self,
         key: &LineKey,
         inst: &Instrument,
-        te: DateTime<Utc>,
+        te: Timestamp,
         price: f64,
         size: f64,
         k: i64,
@@ -735,7 +740,7 @@ impl Engine {
     fn history(
         &mut self,
         req: &HistoryRequest,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<HistoryResponse, BackendError> {
         let idx = self
             .universe
@@ -760,7 +765,7 @@ impl Engine {
                 if end - start > span_limit {
                     return Err(invalid(format!(
                         "range too long for {tf} bars (max {} days)",
-                        span_limit.num_days()
+                        span_limit.as_hours() / 24
                     )));
                 }
                 let mut bars = self.generate(idx, &inst, tf, start, end, rth)?;
@@ -778,13 +783,14 @@ impl Engine {
                 let end = before.min(now);
                 let per_bar =
                     tf.nominal_seconds() as f64 * if tf.is_intraday() { 4.0 } else { 1.6 };
-                let guess = (per_bar * count as f64).min(span_limit.num_seconds() as f64) as i64;
-                let mut span = Duration::seconds(guess.max(60));
+                let guess = (per_bar * count as f64).min(span_limit.as_secs() as f64) as i64;
+                let mut span = SignedDuration::from_secs(guess.max(60));
                 loop {
                     let span_capped = span.min(span_limit);
                     // `before` comes from the UI and may be near the minimum representable time.
                     let start = end
-                        .checked_sub_signed(span_capped)
+                        .checked_sub(span_capped)
+                        .ok()
                         .map_or(floor, |s| s.max(floor));
                     let mut bars = self.generate(idx, &inst, tf, start, end, rth)?;
                     if bars.len() >= count || start <= floor || span >= span_limit {
@@ -794,7 +800,7 @@ impl Engine {
                         let first = bars.first().map_or(start, |b| b.time);
                         return Ok((bars, first.min(end), end));
                     }
-                    span = span * 2;
+                    span *= 2;
                 }
             }
         }
@@ -806,8 +812,8 @@ impl Engine {
         idx: usize,
         inst: &Instrument,
         tf: Timeframe,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         regular_only: bool,
     ) -> Result<Vec<Bar>, BackendError> {
         if start >= end {
@@ -833,7 +839,7 @@ impl Engine {
             }
         } else {
             let first = sched.trading_date(aligned);
-            let last = sched.trading_date(end - Duration::nanoseconds(1));
+            let last = sched.trading_date(end - SignedDuration::from_nanos(1));
             let daily = self
                 .gen
                 .daily_bars(idx, inst, first, last, end, regular_only);

@@ -38,16 +38,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{
-    DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
-};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::bar::Bar;
 use crate::session::{
     add_days, is_supported_time, month_first, next_month_first, week_monday, SessionMode,
     SessionSchedule, UtcSpan,
 };
+use crate::time::{floor_second, floor_to, seconds_of_day};
 use crate::timeframe::Timeframe;
 
 /// Length of IB real-time bars, the base resolution for [`BarAggregator::push_bar`].
@@ -56,12 +56,12 @@ pub const BASE_BAR_SECONDS: i64 = 5;
 /// A half-open aggregation bucket `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Bucket {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: Timestamp,
+    pub end: Timestamp,
 }
 
 impl Bucket {
-    pub fn contains(&self, t: DateTime<Utc>) -> bool {
+    pub fn contains(&self, t: Timestamp) -> bool {
         self.start <= t && t < self.end
     }
 }
@@ -86,7 +86,7 @@ pub fn bucket_for(
     schedule: &SessionSchedule,
     tf: Timeframe,
     mode: SessionMode,
-    t: DateTime<Utc>,
+    t: Timestamp,
 ) -> Bucket {
     bucket_guarded(schedule, tf, mode, t, &mut BucketCache::default())
 }
@@ -96,13 +96,13 @@ fn bucket_guarded(
     schedule: &SessionSchedule,
     tf: Timeframe,
     mode: SessionMode,
-    t: DateTime<Utc>,
+    t: Timestamp,
     cache: &mut BucketCache,
 ) -> Bucket {
     if !is_supported_time(t) {
         return Bucket {
             start: t,
-            end: t.checked_add_signed(Duration::seconds(1)).unwrap_or(t),
+            end: t.checked_add(SignedDuration::from_secs(1)).unwrap_or(t),
         };
     }
     bucket_cached(schedule, tf, mode, t, cache)
@@ -113,11 +113,11 @@ fn bucket_guarded(
 /// [`resample`] reuses them instead of repeating the local-to-UTC conversions.
 #[derive(Debug, Clone, Default)]
 struct DayStartCache {
-    entries: [Option<(NaiveDate, DateTime<Utc>)>; 2],
+    entries: [Option<(Date, Timestamp)>; 2],
 }
 
 impl DayStartCache {
-    fn get(&mut self, schedule: &SessionSchedule, date: NaiveDate) -> DateTime<Utc> {
+    fn get(&mut self, schedule: &SessionSchedule, date: Date) -> Timestamp {
         for (d, t) in self.entries.iter().flatten() {
             if *d == date {
                 return *t;
@@ -134,11 +134,11 @@ impl DayStartCache {
 #[derive(Debug, Clone, Default)]
 struct BucketCache {
     days: DayStartCache,
-    regular: Option<(NaiveDate, Vec<UtcSpan>)>,
+    regular: Option<(Date, Vec<UtcSpan>)>,
 }
 
 impl BucketCache {
-    fn regular_spans(&mut self, schedule: &SessionSchedule, date: NaiveDate) -> &[UtcSpan] {
+    fn regular_spans(&mut self, schedule: &SessionSchedule, date: Date) -> &[UtcSpan] {
         if self.regular.as_ref().is_none_or(|(d, _)| *d != date) {
             self.regular = Some((date, schedule.regular_spans(date)));
         }
@@ -149,11 +149,7 @@ impl BucketCache {
 
     /// Regular-hours open used as the start of RTH daily and longer buckets beginning on
     /// `date`: the first regular span of `date`, else the template's RTH open, else `None`.
-    fn regular_open(
-        &mut self,
-        schedule: &SessionSchedule,
-        date: NaiveDate,
-    ) -> Option<DateTime<Utc>> {
+    fn regular_open(&mut self, schedule: &SessionSchedule, date: Date) -> Option<Timestamp> {
         if let Some(span) = self.regular_spans(schedule, date).first() {
             return Some(span.start);
         }
@@ -168,11 +164,14 @@ fn bucket_cached(
     schedule: &SessionSchedule,
     tf: Timeframe,
     mode: SessionMode,
-    t: DateTime<Utc>,
+    t: Timestamp,
     cache: &mut BucketCache,
 ) -> Bucket {
-    let local_t = t.with_timezone(&schedule.timezone());
-    let date = schedule.trading_date_of_local(local_t.naive_local());
+    let tz = schedule.timezone();
+    // One time-zone lookup for `t`; the local time follows from the fixed offset.
+    let offset_t = tz.to_offset(t);
+    let local_t = offset_t.to_datetime(t);
+    let date = schedule.trading_date_of_local(local_t);
     let (start, end) = match tf.intraday_seconds() {
         Some(step) => {
             let mut lo = cache.days.get(schedule, date);
@@ -189,7 +188,7 @@ fn bucket_cached(
                     }
                 }
             }
-            let (s, e) = clock_bucket(&local_t, t, i64::from(step));
+            let (s, e) = clock_bucket(tz, local_t, offset_t, t, i64::from(step));
             (s.max(lo), e.min(hi))
         }
         None => {
@@ -221,52 +220,58 @@ fn bucket_cached(
     } else {
         // Defensive fallback for pathological time-zone data: an epoch-aligned bucket.
         let step = tf.nominal_seconds().max(1) as i64;
-        let s = t.timestamp().div_euclid(step) * step;
-        let start = DateTime::from_timestamp(s, 0).unwrap_or(t);
+        let start = floor_to(t, step);
         Bucket {
             start,
-            end: start + Duration::seconds(step),
+            end: start
+                .checked_add(SignedDuration::from_secs(step))
+                .unwrap_or(start),
         }
     }
 }
 
 /// The local-clock-aligned bucket of `step` seconds containing `t` (`local_t` is `t` in the
-/// schedule's time zone), before day clipping.
+/// schedule's time zone `tz`, at UTC offset `offset_t`), before day clipping. `t` must be
+/// supported ([`is_supported_time`]), so the civil arithmetic below cannot overflow.
 fn clock_bucket(
-    local_t: &DateTime<Tz>,
-    t: DateTime<Utc>,
+    tz: &TimeZone,
+    local_t: DateTime,
+    offset_t: Offset,
+    t: Timestamp,
     step: i64,
-) -> (DateTime<Utc>, DateTime<Utc>) {
-    let tz = local_t.timezone();
-    let local = local_t.naive_local();
-    let secs = i64::from(local.time().num_seconds_from_midnight());
+) -> (Timestamp, Timestamp) {
+    let secs = seconds_of_day(local_t.time());
     let floor = secs - secs.rem_euclid(step);
-    let midnight = local.date().and_time(chrono::NaiveTime::MIN);
-    let start_local = midnight + Duration::seconds(floor);
-    let end_local = start_local + Duration::seconds(step);
+    let midnight = local_t.date().to_datetime(Time::midnight());
+    let start_local = midnight
+        .checked_add(SignedDuration::from_secs(floor))
+        .unwrap_or(midnight);
+    let end_local = start_local
+        .checked_add(SignedDuration::from_secs(step))
+        .unwrap_or(start_local);
+    let step_dur = SignedDuration::from_secs(step);
     // Start: the latest candidate not after `t` (distinguishes repeated fall-back hours).
     let start = resolve_bound(tz, start_local, |c| c <= t, true).unwrap_or(t);
     // End: the earliest candidate after `t`.
-    let mut end =
-        resolve_bound(tz, end_local, |c| c > t, false).unwrap_or(start + Duration::seconds(step));
+    let mut end = resolve_bound(tz, end_local, |c| c > t, false)
+        .unwrap_or_else(|| start.checked_add(step_dur).unwrap_or(start));
     // A DST fall-back between `t` and `end` can set the local clock back below the bucket start;
     // the bucket then ends at that transition (the repeated local time starts a new bucket).
-    let offset = |x: DateTime<Utc>| x.with_timezone(&tz).offset().fix().local_minus_utc();
-    let off_t = local_t.offset().fix().local_minus_utc();
-    if offset(end) != off_t {
+    let offset = |x: Timestamp| tz.to_offset(x);
+    if offset(end) != offset_t {
         // Binary search (whole seconds) for the first instant with the new offset.
-        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap_or(t);
-        let (mut lo, mut hi) = (t.timestamp(), end.timestamp());
+        let at = |s: i64| Timestamp::from_second(s).unwrap_or(t);
+        let (mut lo, mut hi) = (floor_second(t), floor_second(end));
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
-            if offset(at(mid)) == off_t {
+            if offset(at(mid)) == offset_t {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
         let transition = at(hi);
-        if transition > t && transition.with_timezone(&tz).naive_local() <= start_local {
+        if transition > t && tz.to_datetime(transition) <= start_local {
             end = end.min(transition);
         }
     }
@@ -276,15 +281,17 @@ fn clock_bucket(
 /// Resolves a local time to UTC choosing among DST candidates with `pred`, preferring the latest
 /// (`latest = true`) or earliest matching candidate. Gaps resolve to the transition instant.
 fn resolve_bound(
-    tz: chrono_tz::Tz,
-    local: NaiveDateTime,
-    pred: impl Fn(DateTime<Utc>) -> bool,
+    tz: &TimeZone,
+    local: DateTime,
+    pred: impl Fn(Timestamp) -> bool,
     latest: bool,
-) -> Option<DateTime<Utc>> {
-    match tz.from_local_datetime(&local) {
-        LocalResult::Single(a) => Some(a.with_timezone(&Utc)),
-        LocalResult::Ambiguous(a, b) => {
-            let (a, b) = (a.with_timezone(&Utc), b.with_timezone(&Utc));
+) -> Option<Timestamp> {
+    match tz.to_ambiguous_timestamp(local).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(local).ok(),
+        AmbiguousOffset::Fold { before, after } => {
+            // `before` (the pre-transition offset) gives the earlier instant.
+            let a = before.to_timestamp(local).ok()?;
+            let b = after.to_timestamp(local).ok()?;
             let (first, second) = if latest { (b, a) } else { (a, b) };
             if pred(first) {
                 Some(first)
@@ -292,7 +299,7 @@ fn resolve_bound(
                 Some(second)
             }
         }
-        LocalResult::None => Some(crate::session::resolve_local(tz, local)),
+        AmbiguousOffset::Gap { .. } => Some(crate::session::resolve_local(tz, local)),
     }
 }
 
@@ -379,10 +386,10 @@ struct Forming {
     /// Aggregate of the base (5s) bars received for this bucket.
     committed: Option<Bar>,
     /// Start time of the last committed base bar.
-    last_base: Option<DateTime<Utc>>,
+    last_base: Option<Timestamp>,
     /// Ticks received after the last base bar, aggregated per 5s slot. They are provisional:
     /// when the base bar for a slot arrives, it replaces that slot's ticks.
-    provisional: BTreeMap<DateTime<Utc>, Bar>,
+    provisional: BTreeMap<Timestamp, Bar>,
     /// `committed` merged with `provisional`, stamped with `bucket.start`.
     view: Bar,
 }
@@ -420,7 +427,7 @@ pub struct BarAggregator {
     cache: BucketCache,
     forming: Option<Forming>,
     /// End of the last closed bucket; older data is ignored.
-    closed_until: Option<DateTime<Utc>>,
+    closed_until: Option<Timestamp>,
 }
 
 impl BarAggregator {
@@ -467,7 +474,7 @@ impl BarAggregator {
         self.forming().copied()
     }
 
-    fn is_late(&self, t: DateTime<Utc>) -> bool {
+    fn is_late(&self, t: Timestamp) -> bool {
         self.closed_until.is_some_and(|c| t < c)
     }
 
@@ -479,7 +486,7 @@ impl BarAggregator {
     }
 
     /// Prepares the forming bucket for data at `t`. Returns `None` if `t` is too old.
-    fn roll_to(&mut self, t: DateTime<Utc>, closed: &mut Vec<Bar>) -> Option<()> {
+    fn roll_to(&mut self, t: Timestamp, closed: &mut Vec<Bar>) -> Option<()> {
         if self.is_late(t) {
             return None;
         }
@@ -539,12 +546,15 @@ impl BarAggregator {
             None => f.committed = Some(*bar),
         }
         f.last_base = Some(bar.time);
-        // The base bar supersedes ticks of its own (and earlier) slots.
-        let keep = f.provisional.split_off(&(bar.time + Duration::seconds(1)));
+        // The base bar supersedes ticks of its own (and earlier) slots. `bar.is_valid()`
+        // guarantees a supported timestamp, so these additions cannot overflow.
+        let keep = f
+            .provisional
+            .split_off(&(bar.time + SignedDuration::from_secs(1)));
         f.provisional = keep;
         f.rebuild_view();
         let bucket_end = f.bucket.end;
-        if bar.time + Duration::seconds(BASE_BAR_SECONDS) >= bucket_end {
+        if bar.time + SignedDuration::from_secs(BASE_BAR_SECONDS) >= bucket_end {
             if let Some(b) = self.close_forming() {
                 closed.push(b);
             }
@@ -561,7 +571,7 @@ impl BarAggregator {
     /// Ticks older than the forming bucket, or inside a 5s slot whose base bar has already been
     /// received, are ignored. Non-finite prices or sizes, and timestamps outside the supported
     /// range ([`is_supported_time`]), are ignored; a negative size counts as 0.
-    pub fn push_tick(&mut self, time: DateTime<Utc>, price: f64, size: f64) -> BarUpdate {
+    pub fn push_tick(&mut self, time: Timestamp, price: f64, size: f64) -> BarUpdate {
         if !price.is_finite() || !size.is_finite() || !is_supported_time(time) {
             return BarUpdate::ignored(self.forming_bar());
         }
@@ -573,8 +583,7 @@ impl BarAggregator {
         let Some(f) = self.forming.as_mut() else {
             return BarUpdate::ignored(None);
         };
-        let slot_secs = time.timestamp().div_euclid(BASE_BAR_SECONDS) * BASE_BAR_SECONDS;
-        let slot = DateTime::from_timestamp(slot_secs, 0).unwrap_or(time);
+        let slot = floor_to(time, BASE_BAR_SECONDS);
         if f.last_base.is_some_and(|lb| slot <= lb) {
             return BarUpdate {
                 closed,
@@ -595,7 +604,7 @@ impl BarAggregator {
     }
 
     /// Closes the forming bar if its bucket has ended by `now`.
-    pub fn on_time(&mut self, now: DateTime<Utc>) -> BarUpdate {
+    pub fn on_time(&mut self, now: Timestamp) -> BarUpdate {
         match &self.forming {
             Some(f) if f.bucket.end <= now => {
                 let closed: Vec<Bar> = self.close_forming().into_iter().collect();
@@ -613,13 +622,29 @@ impl BarAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use crate::time::time_zone;
 
-    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, s, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
     }
 
-    fn bar5(t: DateTime<Utc>, o: f64, h: f64, l: f64, c: f64, v: f64) -> Bar {
+    fn mins(n: i64) -> SignedDuration {
+        SignedDuration::from_mins(n)
+    }
+
+    fn secs(n: i64) -> SignedDuration {
+        SignedDuration::from_secs(n)
+    }
+
+    fn tz(name: &str) -> TimeZone {
+        time_zone(name).unwrap()
+    }
+
+    fn bar5(t: Timestamp, o: f64, h: f64, l: f64, c: f64, v: f64) -> Bar {
         Bar::new(t, o, h, l, c, v)
     }
 
@@ -713,8 +738,8 @@ mod tests {
         let schedules = [
             SessionSchedule::us_equities(),
             SessionSchedule::cme_equity_futures(),
-            SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl.clone()).unwrap(),
-            SessionSchedule::new("lh24", chrono_tz::Australia::Lord_Howe, tmpl).unwrap(),
+            SessionSchedule::new("ny24", tz("America/New_York"), tmpl.clone()).unwrap(),
+            SessionSchedule::new("lh24", tz("Australia/Lord_Howe"), tmpl).unwrap(),
             ny_rth_overnight(),
             stocks_with_early_close(),
         ];
@@ -731,7 +756,7 @@ mod tests {
         {
             for start in starts {
                 let bars: Vec<Bar> = (0..(4 * 24 * 60 / 7))
-                    .map(|i| bar5(start + Duration::minutes(7 * i), 1.0, 2.0, 0.5, 1.5, 1.0))
+                    .map(|i| bar5(start + mins(7 * i), 1.0, 2.0, 0.5, 1.5, 1.0))
                     .collect();
                 for tf in [
                     Timeframe::Min15,
@@ -771,7 +796,7 @@ mod tests {
     fn dst_fall_back_hour_forms_two_buckets() {
         // Use the 24x7 schedule in New York time to see the repeated hour.
         let tmpl = SessionSchedule::always_open().template().clone();
-        let s = SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl).unwrap();
+        let s = SessionSchedule::new("ny24", tz("America/New_York"), tmpl).unwrap();
         // 2026-11-01: 01:30 EDT = 05:30 UTC, 01:30 EST = 06:30 UTC.
         let a = bucket_for(
             &s,
@@ -805,14 +830,17 @@ mod tests {
             SessionMode::Extended,
             utc(2026, 11, 1, 12, 0, 0),
         );
-        assert_eq!(d.end - d.start, Duration::hours(25));
+        assert_eq!(
+            d.end.duration_since(d.start),
+            SignedDuration::from_hours(25)
+        );
     }
 
     #[test]
     fn buckets_partition_time_across_dst_changes() {
         let tmpl = SessionSchedule::always_open().template().clone();
         let schedules = [
-            SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl).unwrap(),
+            SessionSchedule::new("ny24", tz("America/New_York"), tmpl).unwrap(),
             SessionSchedule::cme_equity_futures(),
             SessionSchedule::us_equities(),
             ny_rth_overnight(),
@@ -849,7 +877,7 @@ mod tests {
                             }
                         }
                         prev = Some(b);
-                        t += Duration::minutes(5);
+                        t += mins(5);
                     }
                 }
             }
@@ -863,14 +891,7 @@ mod tests {
         let mut last = BarUpdate::default();
         for i in 0..12 {
             let p = 100.0 + i as f64;
-            last = agg.push_bar(&bar5(
-                t0 + Duration::seconds(5 * i),
-                p,
-                p + 0.5,
-                p - 0.5,
-                p + 0.2,
-                10.0,
-            ));
+            last = agg.push_bar(&bar5(t0 + secs(5 * i), p, p + 0.5, p - 0.5, p + 0.2, 10.0));
             if i < 11 {
                 assert!(last.closed.is_empty());
                 assert!(last.changed);
@@ -886,7 +907,7 @@ mod tests {
         );
         assert!(last.forming.is_none());
         // Late bar for the closed minute is ignored.
-        let u = agg.push_bar(&bar5(t0 + Duration::seconds(30), 1.0, 1.0, 1.0, 1.0, 1.0));
+        let u = agg.push_bar(&bar5(t0 + secs(30), 1.0, 1.0, 1.0, 1.0, 1.0));
         assert!(!u.changed);
     }
 
@@ -896,17 +917,10 @@ mod tests {
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_bar(&bar5(t0, 10.0, 11.0, 9.0, 10.5, 1.0));
         // Next data 3 minutes later: one closed bar, no empty bars in between.
-        let u = agg.push_bar(&bar5(
-            t0 + Duration::minutes(3),
-            12.0,
-            12.0,
-            12.0,
-            12.0,
-            2.0,
-        ));
+        let u = agg.push_bar(&bar5(t0 + mins(3), 12.0, 12.0, 12.0, 12.0, 2.0));
         assert_eq!(u.closed.len(), 1);
         assert_eq!(u.closed[0].time, t0);
-        assert_eq!(u.forming.unwrap().time, t0 + Duration::minutes(3));
+        assert_eq!(u.forming.unwrap().time, t0 + mins(3));
     }
 
     #[test]
@@ -914,17 +928,10 @@ mod tests {
         let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_bar(&bar5(t0, 10.0, 10.0, 10.0, 10.0, 1.0));
-        let u = agg.push_bar(&bar5(
-            t0 + Duration::seconds(115),
-            11.0,
-            11.0,
-            11.0,
-            11.0,
-            1.0,
-        ));
+        let u = agg.push_bar(&bar5(t0 + secs(115), 11.0, 11.0, 11.0, 11.0, 1.0));
         assert_eq!(u.closed.len(), 2);
         assert_eq!(u.closed[0].time, t0);
-        assert_eq!(u.closed[1].time, t0 + Duration::minutes(1));
+        assert_eq!(u.closed[1].time, t0 + mins(1));
         assert!(u.forming.is_none());
     }
 
@@ -932,10 +939,10 @@ mod tests {
     fn ticks_are_replaced_by_base_bar() {
         let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
-        let u = agg.push_tick(t0 + Duration::seconds(1), 100.0, 5.0);
+        let u = agg.push_tick(t0 + secs(1), 100.0, 5.0);
         assert!(u.changed && u.closed.is_empty());
-        agg.push_tick(t0 + Duration::seconds(2), 101.0, 5.0);
-        let u = agg.push_tick(t0 + Duration::seconds(6), 102.0, 1.0); // next slot
+        agg.push_tick(t0 + secs(2), 101.0, 5.0);
+        let u = agg.push_tick(t0 + secs(6), 102.0, 1.0); // next slot
         let f = u.forming.unwrap();
         assert_eq!(
             (f.open, f.high, f.low, f.close, f.volume),
@@ -949,18 +956,11 @@ mod tests {
             (100.0, 102.0, 99.5, 102.0, 13.0)
         );
         // A late tick inside slot 0 is ignored.
-        let u = agg.push_tick(t0 + Duration::seconds(3), 50.0, 100.0);
+        let u = agg.push_tick(t0 + secs(3), 50.0, 100.0);
         assert!(!u.changed);
         assert_eq!(agg.forming().unwrap().low, 99.5);
         // Base bar for slot 5 replaces the slot-5 tick.
-        let u = agg.push_bar(&bar5(
-            t0 + Duration::seconds(5),
-            101.0,
-            102.0,
-            101.0,
-            101.5,
-            4.0,
-        ));
+        let u = agg.push_bar(&bar5(t0 + secs(5), 101.0, 102.0, 101.0, 101.5, 4.0));
         let f = u.forming.unwrap();
         assert_eq!((f.close, f.volume), (101.5, 16.0));
     }
@@ -970,17 +970,14 @@ mod tests {
         let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_tick(t0, 10.0, 1.0);
-        let u = agg.push_tick(t0 + Duration::seconds(61), 11.0, 1.0);
+        let u = agg.push_tick(t0 + secs(61), 11.0, 1.0);
         assert_eq!(u.closed.len(), 1);
         assert_eq!(u.closed[0].close, 10.0);
         assert_eq!(u.forming.unwrap().open, 11.0);
         // Invalid input is ignored.
+        assert!(!agg.push_tick(t0 + secs(62), f64::NAN, 1.0).changed);
         assert!(
-            !agg.push_tick(t0 + Duration::seconds(62), f64::NAN, 1.0)
-                .changed
-        );
-        assert!(
-            !agg.push_bar(&bar5(t0 + Duration::seconds(65), 1.0, 0.5, 1.0, 1.0, 1.0))
+            !agg.push_bar(&bar5(t0 + secs(65), 1.0, 0.5, 1.0, 1.0, 1.0))
                 .changed
         );
     }
@@ -1041,7 +1038,7 @@ mod tests {
             .map(|i| {
                 let p = 100.0 + ((i * 7) % 13) as f64 * 0.1;
                 bar5(
-                    t0 + Duration::seconds(5 * i),
+                    t0 + secs(5 * i),
                     p,
                     p + 0.3,
                     p - 0.2,
@@ -1072,8 +1069,8 @@ mod tests {
     fn resample_daily_to_weekly_and_monthly() {
         let sched = SessionSchedule::us_equities();
         let days = sched.trading_days(
-            NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
-            NaiveDate::from_ymd_opt(2026, 7, 31).unwrap(),
+            Date::new(2026, 6, 1).unwrap(),
+            Date::new(2026, 7, 31).unwrap(),
         );
         let bars: Vec<Bar> = days
             .iter()
@@ -1118,7 +1115,7 @@ mod tests {
         let sched = SessionSchedule::us_equities();
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         let a = bar5(t0, 1.0, 1.0, 1.0, 1.0, 1.0);
-        let b = bar5(t0 - Duration::seconds(5), 1.0, 1.0, 1.0, 1.0, 1.0);
+        let b = bar5(t0 - secs(5), 1.0, 1.0, 1.0, 1.0, 1.0);
         assert_eq!(
             resample(
                 &[a, b],
@@ -1164,7 +1161,7 @@ mod tests {
 
     #[test]
     fn extreme_timestamps_do_not_panic() {
-        let extremes = [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+        let extremes = [Timestamp::MIN, Timestamp::MAX];
         let schedules = [
             SessionSchedule::us_equities(),
             SessionSchedule::cme_equity_futures(),
@@ -1206,7 +1203,7 @@ mod tests {
             crate::session::DayTime::new(0, 1, 30),
             crate::session::DayTime::new(0, 5, 0),
         )];
-        SessionSchedule::new("ny-rth-overnight", chrono_tz::America::New_York, tmpl).unwrap()
+        SessionSchedule::new("ny-rth-overnight", tz("America/New_York"), tmpl).unwrap()
     }
 
     /// US equities with IB hours for Thanksgiving week 2026: closed Thursday, Black Friday
@@ -1219,7 +1216,7 @@ mod tests {
         s
     }
 
-    fn rth(s: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    fn rth(s: &SessionSchedule, tf: Timeframe, t: Timestamp) -> (Timestamp, Timestamp) {
         let b = bucket_for(s, tf, SessionMode::Regular, t);
         (b.start, b.end)
     }
@@ -1398,7 +1395,7 @@ mod tests {
     }
 
     /// RTH-only 5s bars of `s` in `[from, to)`.
-    fn rth_bars(s: &SessionSchedule, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<Bar> {
+    fn rth_bars(s: &SessionSchedule, from: Timestamp, to: Timestamp) -> Vec<Bar> {
         let mut out = Vec::new();
         let mut t = from;
         let mut i = 0u64;
@@ -1408,7 +1405,7 @@ mod tests {
                 out.push(bar5(t, p, p + 0.3, p - 0.2, p + 0.1, (i % 5) as f64));
                 i += 1;
             }
-            t += Duration::seconds(5);
+            t += secs(5);
         }
         out
     }
@@ -1482,13 +1479,16 @@ mod tests {
             ]
         );
         // The first bar holds exactly the 30 minutes 09:30-10:00.
-        assert_eq!(hourly[0].volume, bars[..360].iter().map(|b| b.volume).sum());
+        assert_eq!(
+            hourly[0].volume,
+            bars[..360].iter().map(|b| b.volume).sum::<f64>()
+        );
     }
 
     #[test]
     fn rth_extreme_timestamps_do_not_panic() {
         let s = Arc::new(stocks_with_early_close());
-        for t in [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC] {
+        for t in [Timestamp::MIN, Timestamp::MAX] {
             for tf in Timeframe::ALL {
                 let b = bucket_for(&s, tf, SessionMode::Regular, t);
                 assert_eq!(b.start, t);

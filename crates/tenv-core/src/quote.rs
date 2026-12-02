@@ -1,6 +1,6 @@
 //! Top-of-book quote snapshot.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// A quote snapshot. Every field is optional because sources fill them in gradually (IB sends
@@ -22,7 +22,7 @@ pub struct Quote {
     pub high: Option<f64>,
     pub low: Option<f64>,
     /// Time of the last trade.
-    pub last_time: Option<DateTime<Utc>>,
+    pub last_time: Option<Timestamp>,
 }
 
 impl Quote {

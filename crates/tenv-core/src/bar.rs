@@ -1,6 +1,6 @@
 //! OHLCV bars.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// One OHLCV bar.
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// ([`SessionMode::Regular`](crate::SessionMode::Regular)).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bar {
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub open: f64,
     pub high: f64,
     pub low: f64,
@@ -27,14 +27,7 @@ pub struct Bar {
 
 impl Bar {
     /// A bar with OHLCV and no WAP/count.
-    pub fn new(
-        time: DateTime<Utc>,
-        open: f64,
-        high: f64,
-        low: f64,
-        close: f64,
-        volume: f64,
-    ) -> Self {
+    pub fn new(time: Timestamp, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Self {
         Self {
             time,
             open,
@@ -48,7 +41,7 @@ impl Bar {
     }
 
     /// A bar made of a single trade.
-    pub fn from_trade(time: DateTime<Utc>, price: f64, size: f64) -> Self {
+    pub fn from_trade(time: Timestamp, price: f64, size: f64) -> Self {
         Self::new(time, price, price, price, price, size)
     }
 
@@ -112,10 +105,9 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn t(s: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(s, 0).unwrap()
+    fn t(s: i64) -> Timestamp {
+        Timestamp::from_second(s).unwrap()
     }
 
     #[test]

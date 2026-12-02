@@ -18,7 +18,7 @@ pub mod kernel;
 
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use tenv_core::{Bar, SessionSchedule};
 
 use crate::kernel::{EmaK, ExtremumK, RollingStdK, SmaK};
@@ -616,7 +616,7 @@ impl Indicator for Stochastic {
 #[derive(Debug, Clone)]
 pub struct Vwap {
     schedule: Arc<SessionSchedule>,
-    date: Option<NaiveDate>,
+    date: Option<Date>,
     pv: f64,
     volume: f64,
 }
@@ -632,7 +632,7 @@ impl Vwap {
     }
 
     /// `(date, pv, volume)` after adding `bar`, or `None` for unusable input.
-    fn step(&self, bar: &Bar) -> Option<(NaiveDate, f64, f64)> {
+    fn step(&self, bar: &Bar) -> Option<(Date, f64, f64)> {
         if !finite_hlc(bar) || !bar.volume.is_finite() || bar.volume < 0.0 {
             return None;
         }

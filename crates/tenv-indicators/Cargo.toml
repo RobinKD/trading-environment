@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 tenv-core.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

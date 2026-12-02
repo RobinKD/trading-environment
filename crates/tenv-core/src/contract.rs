@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 /// Maximum accepted length of a symbol, exchange, currency or local symbol.
@@ -212,7 +212,7 @@ impl ContractRef {
 
     /// The expiry as a date: the last trading day for `YYYYMMDD`, the first of the month for
     /// `YYYYMM`.
-    pub fn expiry_date(&self) -> Option<NaiveDate> {
+    pub fn expiry_date(&self) -> Option<Date> {
         parse_expiry(self.expiry.as_deref()?).ok()
     }
 
@@ -270,14 +270,14 @@ fn check_field(field: &'static str, value: &str) -> Result<(), ContractError> {
     }
 }
 
-fn parse_expiry(s: &str) -> Result<NaiveDate, ContractError> {
+fn parse_expiry(s: &str) -> Result<Date, ContractError> {
     let err = || ContractError::InvalidExpiry(s.chars().take(MAX_FIELD_LEN).collect());
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(err());
     }
     match s.len() {
-        6 => NaiveDate::parse_from_str(&format!("{s}01"), "%Y%m%d").map_err(|_| err()),
-        8 => NaiveDate::parse_from_str(s, "%Y%m%d").map_err(|_| err()),
+        6 => crate::time::parse_yyyymmdd(&format!("{s}01")).ok_or_else(err),
+        8 => crate::time::parse_yyyymmdd(s).ok_or_else(err),
         _ => Err(err()),
     }
 }
@@ -382,7 +382,7 @@ mod tests {
     fn multiplier_and_expiry_helpers() {
         let c = ContractRef::future("ES", "CME", "202612", "50").unwrap();
         assert_eq!(c.multiplier_value(), Some(50.0));
-        assert_eq!(c.expiry_date(), NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(c.expiry_date(), Date::new(2026, 12, 1).ok());
         assert_eq!(c.display_name(), "ES 202612");
         assert_eq!(
             ContractRef::continuous_future("ES", "CME").display_name(),

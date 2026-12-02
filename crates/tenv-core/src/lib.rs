@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod quote;
 pub mod session;
 pub mod subscription;
+pub mod time;
 pub mod timeframe;
 
 pub use aggregate::{bucket_for, resample, AggregateError, BarAggregator, BarUpdate, Bucket};
@@ -40,4 +41,5 @@ pub use subscription::{
     Acquire, DataKind, LineKey, Release, SubscriptionError, SubscriptionRegistry,
     DEFAULT_LINE_LIMIT,
 };
+pub use time::{time_zone, UnknownTimeZone};
 pub use timeframe::{Timeframe, TimeframeParseError};

@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Months, Utc};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Span, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::aggregate::BarUpdate;
@@ -104,21 +105,26 @@ impl HistoryDuration {
         )
     }
 
-    /// `end - self` in calendar terms (months/years by calendar), saturating at the minimum
-    /// representable time.
-    pub fn before(self, end: DateTime<Utc>) -> DateTime<Utc> {
-        let r = match self {
-            HistoryDuration::Seconds(n) => {
-                end.checked_sub_signed(chrono::Duration::seconds(n.into()))
-            }
-            HistoryDuration::Days(n) => end.checked_sub_signed(chrono::Duration::days(n.into())),
-            HistoryDuration::Weeks(n) => end.checked_sub_signed(chrono::Duration::weeks(n.into())),
-            HistoryDuration::Months(n) => end.checked_sub_months(Months::new(n)),
-            HistoryDuration::Years(n) => n
-                .checked_mul(12)
-                .and_then(|m| end.checked_sub_months(Months::new(m))),
+    /// `end - self` in calendar terms (days of 24 h; months/years by the UTC calendar, clamping
+    /// the day to the month's end), saturating at the minimum representable time.
+    pub fn before(self, end: Timestamp) -> Timestamp {
+        const DAY: i64 = 86_400;
+        let secs = |n: i64| end.checked_sub(SignedDuration::from_secs(n)).ok();
+        let months = |n: i64| {
+            let span = Span::new().try_months(n).ok()?;
+            end.to_zoned_datetime(TimeZone::UTC)
+                .checked_sub(span)
+                .ok()
+                .map(|z| z.timestamp())
         };
-        r.unwrap_or(DateTime::<Utc>::MIN_UTC)
+        let r = match self {
+            HistoryDuration::Seconds(n) => secs(n.into()),
+            HistoryDuration::Days(n) => secs(i64::from(n) * DAY),
+            HistoryDuration::Weeks(n) => secs(i64::from(n) * 7 * DAY),
+            HistoryDuration::Months(n) => months(n.into()),
+            HistoryDuration::Years(n) => n.checked_mul(12).and_then(|m| months(m.into())),
+        };
+        r.unwrap_or(Timestamp::MIN)
     }
 }
 
@@ -127,11 +133,11 @@ impl HistoryDuration {
 pub enum HistoryRange {
     /// Bars in `[end - duration, end)`; `end = None` means "now". Initial chart load.
     EndDuration {
-        end: Option<DateTime<Utc>>,
+        end: Option<Timestamp>,
         duration: HistoryDuration,
     },
     /// The `count` bars immediately before `before` (exclusive). Scroll-back.
-    Before { before: DateTime<Utc>, count: u32 },
+    Before { before: Timestamp, count: u32 },
 }
 
 /// A historical-bars request.
@@ -237,8 +243,8 @@ pub enum Event {
         req_id: RequestId,
         timeframe: Timeframe,
         bars: Vec<Bar>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     },
     /// Live bar update for a [`Command::SubscribeBars`] subscription.
     Bars {
@@ -290,7 +296,14 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
+    fn utc(y: i16, mo: i8, d: i8, h: i8) -> Timestamp {
+        jiff::civil::date(y, mo, d)
+            .at(h, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+    }
 
     #[test]
     fn duration_ib_strings() {
@@ -304,23 +317,11 @@ mod tests {
 
     #[test]
     fn duration_before_uses_calendar_months() {
-        let end = Utc.with_ymd_and_hms(2026, 3, 31, 12, 0, 0).unwrap();
-        assert_eq!(
-            HistoryDuration::Months(1).before(end),
-            Utc.with_ymd_and_hms(2026, 2, 28, 12, 0, 0).unwrap()
-        );
-        assert_eq!(
-            HistoryDuration::Years(1).before(end),
-            Utc.with_ymd_and_hms(2025, 3, 31, 12, 0, 0).unwrap()
-        );
-        assert_eq!(
-            HistoryDuration::Days(2).before(end),
-            Utc.with_ymd_and_hms(2026, 3, 29, 12, 0, 0).unwrap()
-        );
-        assert_eq!(
-            HistoryDuration::Years(u32::MAX).before(end),
-            DateTime::<Utc>::MIN_UTC
-        );
+        let end = utc(2026, 3, 31, 12);
+        assert_eq!(HistoryDuration::Months(1).before(end), utc(2026, 2, 28, 12));
+        assert_eq!(HistoryDuration::Years(1).before(end), utc(2025, 3, 31, 12));
+        assert_eq!(HistoryDuration::Days(2).before(end), utc(2026, 3, 29, 12));
+        assert_eq!(HistoryDuration::Years(u32::MAX).before(end), Timestamp::MIN);
     }
 
     #[test]
@@ -331,7 +332,7 @@ mod tests {
         };
         assert!(q.is_coalescable());
         assert_eq!(q.req_id(), Some(RequestId(1)));
-        let t = Utc.with_ymd_and_hms(2026, 3, 31, 12, 0, 0).unwrap();
+        let t = utc(2026, 3, 31, 12);
         let closing = Event::Bars {
             req_id: RequestId(2),
             update: BarUpdate {

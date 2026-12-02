@@ -15,25 +15,38 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
+use tenv_core::time::floor_second;
 use tenv_core::{bucket_for, resample, Bar, SessionMode, Timeframe};
 
 use crate::rng::{hash_str, seed_of, Rng};
 use crate::universe::Instrument;
 
 /// First date with mock data.
-pub fn epoch() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2000, 1, 3).unwrap_or(NaiveDate::MIN)
+pub fn epoch() -> Date {
+    const EPOCH: Date = Date::constant(2000, 1, 3);
+    EPOCH
 }
 
 /// Date at which each instrument trades near its configured anchor price.
-fn anchor_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2025, 1, 2).unwrap_or(NaiveDate::MIN)
+fn anchor_date() -> Date {
+    const ANCHOR: Date = Date::constant(2025, 1, 2);
+    ANCHOR
 }
 
 /// Last date the generator will produce (guards against absurd requests).
-fn horizon() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2100, 1, 1).unwrap_or(NaiveDate::MAX)
+fn horizon() -> Date {
+    const HORIZON: Date = Date::constant(2100, 1, 1);
+    HORIZON
+}
+
+/// Days since 0000-12-31 in the proleptic Gregorian calendar (0001-01-01 is day 1), the value
+/// chrono's `num_days_from_ce` returned. Part of every per-day seed, so it must never change:
+/// a different value would silently change all generated mock data.
+fn days_from_ce(date: Date) -> i64 {
+    const CE: Date = Date::constant(1, 1, 1);
+    date.duration_since(CE).as_secs().div_euclid(86_400) + 1
 }
 
 const GARCH_ALPHA: f64 = 0.06;
@@ -43,7 +56,7 @@ const DAY_CACHE_LIMIT: usize = 128;
 /// One instrument's daily log-price series.
 #[derive(Debug, Default)]
 struct DailySeries {
-    dates: Vec<NaiveDate>,
+    dates: Vec<Date>,
     /// Cumulative log level after each day's close.
     level: Vec<f64>,
     /// Daily volatility used for each day.
@@ -54,7 +67,7 @@ struct DailySeries {
 /// One trading day of minute bars.
 #[derive(Debug)]
 pub struct DayBars {
-    pub date: NaiveDate,
+    pub date: Date,
     pub bars: Vec<Bar>,
     /// Whether each minute is in regular trading hours.
     pub regular: Vec<bool>,
@@ -65,8 +78,8 @@ pub struct DayBars {
 pub struct PathGen {
     seed: u64,
     series: HashMap<String, DailySeries>,
-    days: HashMap<(usize, NaiveDate), Arc<DayBars>>,
-    daily: HashMap<(usize, NaiveDate, bool), Option<Bar>>,
+    days: HashMap<(usize, Date), Arc<DayBars>>,
+    daily: HashMap<(usize, Date, bool), Option<Bar>>,
 }
 
 fn round_to(v: f64, tick: f64) -> f64 {
@@ -85,17 +98,12 @@ impl PathGen {
         }
     }
 
-    fn day_seed(&self, key: &str, date: NaiveDate, salt: u64) -> u64 {
-        seed_of(&[
-            self.seed,
-            hash_str(key),
-            date.num_days_from_ce() as u64,
-            salt,
-        ])
+    fn day_seed(&self, key: &str, date: Date, salt: u64) -> u64 {
+        seed_of(&[self.seed, hash_str(key), days_from_ce(date) as u64, salt])
     }
 
     /// Extends the daily series of `inst` to cover `until` (inclusive).
-    fn ensure_series(&mut self, inst: &Instrument, until: NaiveDate) {
+    fn ensure_series(&mut self, inst: &Instrument, until: Date) {
         let until = until.max(anchor_date()).min(horizon());
         let seed = self.seed;
         let s = self.series.entry(inst.path_key.clone()).or_default();
@@ -105,7 +113,7 @@ impl PathGen {
             s.variance = var0;
         }
         let mut d = match s.dates.last() {
-            Some(last) => last.succ_opt().unwrap_or(*last),
+            Some(last) => last.tomorrow().unwrap_or(*last),
             None => epoch(),
         };
         while d <= until {
@@ -115,7 +123,7 @@ impl PathGen {
                 let mut rng = Rng::new(seed_of(&[
                     seed,
                     hash_str(&inst.path_key),
-                    d.num_days_from_ce() as u64,
+                    days_from_ce(d) as u64,
                     1,
                 ]));
                 let shock = sigma * rng.normal();
@@ -125,15 +133,15 @@ impl PathGen {
                 s.sigma.push(sigma);
                 s.variance = omega + GARCH_ALPHA * shock * shock + GARCH_BETA * s.variance;
             }
-            match d.succ_opt() {
-                Some(n) => d = n,
-                None => break,
+            match d.tomorrow() {
+                Ok(n) => d = n,
+                Err(_) => break,
             }
         }
     }
 
     /// (open, close, daily sigma) for a trading date, or `None` if no session / out of range.
-    fn day_params(&mut self, inst: &Instrument, date: NaiveDate) -> Option<(f64, f64, f64)> {
+    fn day_params(&mut self, inst: &Instrument, date: Date) -> Option<(f64, f64, f64)> {
         if date < epoch() || date > horizon() {
             return None;
         }
@@ -152,12 +160,7 @@ impl PathGen {
     }
 
     /// Minute bars of one trading day (cached), or `None` if there is no session.
-    pub fn day_bars(
-        &mut self,
-        idx: usize,
-        inst: &Instrument,
-        date: NaiveDate,
-    ) -> Option<Arc<DayBars>> {
+    pub fn day_bars(&mut self, idx: usize, inst: &Instrument, date: Date) -> Option<Arc<DayBars>> {
         if let Some(d) = self.days.get(&(idx, date)) {
             return Some(d.clone());
         }
@@ -174,8 +177,8 @@ impl PathGen {
                 let rth = day.regular.iter().find(|r| r.contains(t));
                 let (vw, qw) = match rth {
                     Some(r) => {
-                        let len = (r.end - r.start).num_seconds().max(1) as f64;
-                        let x = (t - r.start).num_seconds() as f64 / len;
+                        let len = (r.end - r.start).as_secs().max(1) as f64;
+                        let x = (t - r.start).as_secs() as f64 / len;
                         let u = (2.0 * x - 1.0).powi(2);
                         (0.6 + 1.4 * u, 0.5 + 2.0 * u)
                     }
@@ -185,7 +188,7 @@ impl PathGen {
                 regular.push(rth.is_some());
                 var_w.push(vw);
                 vol_w.push(qw);
-                t += Duration::minutes(1);
+                t += SignedDuration::from_mins(1);
             }
         }
         let n = times.len();
@@ -247,7 +250,7 @@ impl PathGen {
         let mut rng = Rng::new(seed_of(&[
             self.seed,
             hash_str(&inst.path_key),
-            minute.time.timestamp() as u64,
+            floor_second(minute.time) as u64,
             4,
         ]));
         let tick = inst.tick_size;
@@ -279,7 +282,7 @@ impl PathGen {
         std::array::from_fn(|k| {
             let (so, sc) = (p[k], p[k + 1]);
             let mut b = Bar::new(
-                minute.time + Duration::seconds(5 * k as i64),
+                minute.time + SignedDuration::from_secs(5 * k as i64),
                 so,
                 so.max(sc),
                 so.min(sc),
@@ -301,7 +304,7 @@ impl PathGen {
         let mut rng = Rng::new(seed_of(&[
             self.seed,
             hash_str(&inst.path_key),
-            bar.time.timestamp() as u64,
+            floor_second(bar.time) as u64,
             5,
         ]));
         let (first, second) = if rng.below(2) == 0 {
@@ -324,8 +327,8 @@ impl PathGen {
         &mut self,
         idx: usize,
         inst: &Instrument,
-        from: DateTime<Utc>,
-        limit: DateTime<Utc>,
+        from: Timestamp,
+        limit: Timestamp,
         base: Timeframe,
         regular_only: bool,
     ) -> Vec<Bar> {
@@ -342,7 +345,7 @@ impl PathGen {
                     if regular_only && !rth {
                         continue;
                     }
-                    let end = bar.time + Duration::minutes(1);
+                    let end = bar.time + SignedDuration::from_mins(1);
                     if end <= from || bar.time >= limit {
                         continue;
                     }
@@ -350,16 +353,17 @@ impl PathGen {
                         out.push(*bar);
                     } else {
                         for sub in self.split_minute(inst, bar) {
-                            if sub.time >= from && sub.time + Duration::seconds(5) <= limit {
+                            if sub.time >= from && sub.time + SignedDuration::from_secs(5) <= limit
+                            {
                                 out.push(sub);
                             }
                         }
                     }
                 }
             }
-            match d.succ_opt() {
-                Some(n) => d = n,
-                None => break,
+            match d.tomorrow() {
+                Ok(n) => d = n,
+                Err(_) => break,
             }
         }
         out
@@ -370,7 +374,7 @@ impl PathGen {
         &mut self,
         idx: usize,
         inst: &Instrument,
-        date: NaiveDate,
+        date: Date,
         regular_only: bool,
     ) -> Option<Bar> {
         if let Some(b) = self.daily.get(&(idx, date, regular_only)) {
@@ -403,16 +407,16 @@ impl PathGen {
         &mut self,
         idx: usize,
         inst: &Instrument,
-        first: NaiveDate,
-        last: NaiveDate,
-        now: DateTime<Utc>,
+        first: Date,
+        last: Date,
+        now: Timestamp,
         regular_only: bool,
     ) -> Vec<Bar> {
         let mut out = Vec::new();
         let mut d = first.max(epoch());
         let last = last.min(horizon());
         while d <= last {
-            let day_end = inst.schedule.day_start_utc(d.succ_opt().unwrap_or(d));
+            let day_end = inst.schedule.day_start_utc(d.tomorrow().unwrap_or(d));
             if day_end <= now {
                 out.extend(self.daily_bar(idx, inst, d, regular_only));
             } else {
@@ -428,9 +432,9 @@ impl PathGen {
                     out.append(&mut bars);
                 }
             }
-            match d.succ_opt() {
-                Some(n) => d = n,
-                None => break,
+            match d.tomorrow() {
+                Ok(n) => d = n,
+                Err(_) => break,
             }
         }
         out
@@ -442,8 +446,8 @@ impl PathGen {
         &mut self,
         idx: usize,
         inst: &Instrument,
-        t: DateTime<Utc>,
-    ) -> Option<(DateTime<Utc>, f64)> {
+        t: Timestamp,
+    ) -> Option<(Timestamp, f64)> {
         let mut d = inst.schedule.trading_date(t);
         for _ in 0..10 {
             if let Some(day) = self.day_bars(idx, inst, d) {
@@ -451,24 +455,24 @@ impl PathGen {
                     .bars
                     .iter()
                     .rev()
-                    .find(|b| b.time + Duration::minutes(1) <= t)
+                    .find(|b| b.time + SignedDuration::from_mins(1) <= t)
                 {
-                    return Some((b.time + Duration::minutes(1), b.close));
+                    return Some((b.time + SignedDuration::from_mins(1), b.close));
                 }
             }
-            d = d.pred_opt()?;
+            d = d.yesterday().ok()?;
         }
         None
     }
 
     /// Close of the last complete trading day before trading date `date`.
-    pub fn prev_close(&mut self, idx: usize, inst: &Instrument, date: NaiveDate) -> Option<f64> {
-        let mut d = date.pred_opt()?;
+    pub fn prev_close(&mut self, idx: usize, inst: &Instrument, date: Date) -> Option<f64> {
+        let mut d = date.yesterday().ok()?;
         for _ in 0..10 {
             if let Some(b) = self.daily_bar(idx, inst, d, false) {
                 return Some(b.close);
             }
-            d = d.pred_opt()?;
+            d = d.yesterday().ok()?;
         }
         None
     }
@@ -478,11 +482,28 @@ impl PathGen {
 mod tests {
     use super::*;
     use crate::universe::Universe;
-    use chrono::TimeZone;
+
+    fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, s, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+    }
+
+    #[test]
+    fn days_from_ce_matches_chrono() {
+        // Reference values of chrono's `NaiveDate::num_days_from_ce` (seed input).
+        assert_eq!(days_from_ce(Date::constant(1, 1, 1)), 1);
+        assert_eq!(days_from_ce(Date::constant(1970, 1, 1)), 719_163);
+        assert_eq!(days_from_ce(Date::constant(2000, 1, 3)), 730_122);
+        assert_eq!(days_from_ce(Date::constant(2026, 12, 2)), 739_952);
+        assert_eq!(days_from_ce(Date::constant(0, 12, 31)), 0);
+    }
 
     fn setup() -> (Universe, PathGen) {
         (
-            Universe::standard(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(), false),
+            Universe::standard(Date::new(2026, 12, 2).unwrap(), false),
             PathGen::new(7),
         )
     }
@@ -500,7 +521,7 @@ mod tests {
     fn minute_bars_are_valid_and_respect_sessions() {
         let (u, mut g) = setup();
         let (i, aapl) = inst(&u, "AAPL");
-        let date = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        let date = Date::new(2026, 6, 16).unwrap();
         let day = g.day_bars(i, aapl, date).unwrap();
         assert_eq!(day.bars.len(), 16 * 60); // 04:00-20:00
         assert_eq!(day.regular.iter().filter(|r| **r).count(), 390);
@@ -527,7 +548,7 @@ mod tests {
         assert!(ext < rth / 4.0);
         // Weekend: no bars.
         assert!(g
-            .day_bars(i, aapl, NaiveDate::from_ymd_opt(2026, 6, 20).unwrap())
+            .day_bars(i, aapl, Date::new(2026, 6, 20).unwrap())
             .is_none());
     }
 
@@ -545,7 +566,7 @@ mod tests {
             );
             // Twenty years earlier the price is still positive and within a sane range.
             let old = g
-                .daily_bar(i, it, NaiveDate::from_ymd_opt(2005, 3, 1).unwrap(), false)
+                .daily_bar(i, it, Date::new(2005, 3, 1).unwrap(), false)
                 .unwrap();
             assert!(
                 old.close > it.anchor_price / 50.0 && old.close < it.anchor_price * 50.0,
@@ -561,9 +582,9 @@ mod tests {
         let mut g2 = PathGen::new(7);
         let mut g3 = PathGen::new(8);
         let (i, es) = inst(&u, "ES");
-        let d = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let d = Date::new(2026, 3, 10).unwrap();
         // g2 generates a later date first.
-        g2.day_bars(i, es, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap());
+        g2.day_bars(i, es, Date::new(2026, 11, 10).unwrap());
         let a = g1.day_bars(i, es, d).unwrap();
         let b = g2.day_bars(i, es, d).unwrap();
         let c = g3.day_bars(i, es, d).unwrap();
@@ -584,7 +605,7 @@ mod tests {
             .iter()
             .position(|i| i.contract.symbol == "ES" && i.contract.expiry.is_none())
             .unwrap();
-        let d = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let d = Date::new(2026, 3, 10).unwrap();
         let a = g.daily_bar(fut, &u.instruments()[fut], d, false);
         let b = g.daily_bar(cont, &u.instruments()[cont], d, false);
         assert_eq!(a, b);
@@ -594,9 +615,7 @@ mod tests {
     fn splits_and_ticks_aggregate_exactly() {
         let (u, mut g) = setup();
         let (i, nq) = inst(&u, "NQ");
-        let day = g
-            .day_bars(i, nq, NaiveDate::from_ymd_opt(2026, 6, 16).unwrap())
-            .unwrap();
+        let day = g.day_bars(i, nq, Date::new(2026, 6, 16).unwrap()).unwrap();
         for m in day.bars.iter().take(300) {
             let subs = g.split_minute(nq, m);
             let mut agg = subs[0];
@@ -626,9 +645,7 @@ mod tests {
     fn indices_have_no_volume() {
         let (u, mut g) = setup();
         let (i, spx) = inst(&u, "SPX");
-        let day = g
-            .day_bars(i, spx, NaiveDate::from_ymd_opt(2026, 6, 16).unwrap())
-            .unwrap();
+        let day = g.day_bars(i, spx, Date::new(2026, 6, 16).unwrap()).unwrap();
         assert_eq!(day.bars.len(), 390);
         assert!(day.bars.iter().all(|b| b.volume == 0.0));
     }
@@ -637,28 +654,25 @@ mod tests {
     fn intraday_partial_minute_and_daily_consistency() {
         let (u, mut g) = setup();
         let (i, aapl) = inst(&u, "AAPL");
-        let from = Utc.with_ymd_and_hms(2026, 6, 16, 14, 0, 0).unwrap();
-        let limit = Utc.with_ymd_and_hms(2026, 6, 16, 14, 2, 20).unwrap();
+        let from = utc(2026, 6, 16, 14, 0, 0);
+        let limit = utc(2026, 6, 16, 14, 2, 20);
         let m = g.intraday(i, aapl, from, limit, Timeframe::Min1, false);
         assert_eq!(m.len(), 2 + 4); // two full minutes + four 5s bars
-        assert_eq!(
-            m[2].time,
-            Utc.with_ymd_and_hms(2026, 6, 16, 14, 2, 0).unwrap()
-        );
+        assert_eq!(m[2].time, utc(2026, 6, 16, 14, 2, 0));
         // Daily bar equals the aggregate of the day's minutes.
-        let date = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        let date = Date::new(2026, 6, 16).unwrap();
         let d = g.daily_bar(i, aapl, date, false).unwrap();
         let day = g.day_bars(i, aapl, date).unwrap();
         assert_eq!(d.open, day.bars[0].open);
         assert_eq!(d.close, day.bars.last().unwrap().close);
         assert_eq!(d.volume, day.bars.iter().map(|b| b.volume).sum::<f64>());
         assert_eq!(
-            g.prev_close(i, aapl, NaiveDate::from_ymd_opt(2026, 6, 17).unwrap()),
+            g.prev_close(i, aapl, Date::new(2026, 6, 17).unwrap()),
             Some(d.close)
         );
         // Before the epoch there is nothing.
         assert!(g
-            .daily_bar(i, aapl, NaiveDate::from_ymd_opt(1999, 6, 1).unwrap(), false)
+            .daily_bar(i, aapl, Date::new(1999, 6, 1).unwrap(), false)
             .is_none());
     }
 }
