@@ -9,7 +9,7 @@ The owner runs it on **Linux with TWS** (paper port 7497, live 7496). Crates use
 | Topic | Decision |
 |---|---|
 | Language | 100% Rust, including the TWS connection |
-| TWS client | `ibapi` crate (native Rust TWS API, async/Tokio). 3.x needs TWS server version >= 213; fall back to 2.x if the owner's TWS is older |
+| TWS client | `ibapi` crate (native Rust TWS API, async/Tokio), **5.x** line (owner's TWS is 10.30+). Check the pinned release's minimum TWS server version on docs.rs |
 | UI | `eframe`/`egui` + `egui_dock` for dockable, tabbed, multi-panel layouts |
 | Charts | In-house chart engine on egui's painter (the young `egui-charts` crate may be evaluated as a shortcut, but don't depend on it without asking) |
 | Storage | Local SQLite (`rusqlite`, bundled): bar cache, watchlists, layouts, journal |
