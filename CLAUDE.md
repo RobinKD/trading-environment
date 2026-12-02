@@ -1,0 +1,114 @@
+# Trading Environment
+
+A desktop trading workstation in Rust: TradingView-style charts with built-in indicators, watchlists, option chains and news, connected to Interactive Brokers TWS, plus a Tradezella-style trade journal.
+
+The owner runs it on **Linux with TWS** (paper port 7497, live 7496). Crates use the `tenv-` prefix; the app binary is `trading-environment`.
+
+## Agreed decisions
+
+| Topic | Decision |
+|---|---|
+| Language | 100% Rust, including the TWS connection |
+| TWS client | `ibapi` crate (native Rust TWS API, async/Tokio). 3.x needs TWS server version >= 213; fall back to 2.x if the owner's TWS is older |
+| UI | `eframe`/`egui` + `egui_dock` for dockable, tabbed, multi-panel layouts |
+| Charts | In-house chart engine on egui's painter (the young `egui-charts` crate may be evaluated as a shortcut, but don't depend on it without asking) |
+| Storage | Local SQLite (`rusqlite`, bundled): bar cache, watchlists, layouts, journal |
+| News | IBKR API news + configurable free RSS feeds |
+| First milestone | Charts + watchlist (M1) |
+
+## Workspace layout
+
+```
+Cargo.toml                 # workspace
+crates/
+  tenv-core/              # domain types: Symbol, contract ref, Bar, Timeframe, Quote, Execution, Trade; config
+  tenv-ib/                # wraps ibapi: connection mgr, reconnection, request pacing, ref-counted subscriptions -> events
+  tenv-mock/              # fake market-data source (random-walk bars/quotes) implementing the same interface as tenv-ib
+  tenv-indicators/        # pure, incremental indicator math + unit tests
+  tenv-charts/            # egui chart widget: panes, axes, crosshair, pan/zoom, overlays, markers, drawings
+  tenv-store/             # SQLite: bar cache, watchlists, saved layouts, settings
+  tenv-journal/           # (M3) trade grouping, stats, tags, notes, playbooks, Flex import
+  tenv-news/              # (M4) RSS + IBKR news aggregation
+  tenv-app/               # eframe binary: dock layout, panels, state store, wiring
+```
+
+### Threading model
+- egui on the main thread; repaint only when needed.
+- A Tokio runtime on a background thread owns the market-data backend (`ibapi` client or mock).
+- UI -> backend: `Command` enum over an mpsc channel. Backend -> UI: `Event` enum over a channel, followed by `ctx.request_repaint()`. The UI drains events into an app-state store each frame.
+- Backends sit behind a common `MarketDataBackend` trait so the app runs identically on TWS or on the mock (`--mock` flag).
+- Subscriptions are ref-counted: several panels on the same symbol share one market-data line.
+
+### IBKR constraints to design around
+- Market-data line limit (100 concurrent by default): show usage in the status bar.
+- Historical-data pacing: queue and throttle requests; cache bars in SQLite and only request missing ranges.
+- Real-time bars are 5-second bars; build higher timeframes locally, update the forming candle from ticks.
+- Option greeks/quotes need an OPRA subscription; chains via security-definition option params.
+- API executions only cover recent days; journal history comes from the Flex Web Service.
+
+## Milestones
+
+### M1: Charts + watchlist
+- Connection panel: host/port/client id, status, auto-reconnect, server-version check; `--mock` mode.
+- Symbol search (contract lookup) with autocomplete.
+- Dockable layout with any number of chart panels plus watchlist; save/restore layouts.
+- Chart: candles / OHLC / line; volume pane; timeframes 1m to 1M; pan, zoom, auto-fit price scale; crosshair with OHLC readout; last-price line; extended-hours shading; scroll-back loads older history.
+- Indicators: SMA, EMA, VWAP (session-anchored), Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume MA; overlays and sub-panes; editable parameters and colours.
+- Symbol linking: colour-grouped panels change symbol together.
+- Watchlist: multiple lists, live last/change/%change/volume, sort, add/remove, click to load into linked chart.
+- Basic drawings: horizontal line, trend line.
+
+### M2: Options
+- Option chain panel: expiries x strikes, calls/puts, bid/ask/last/IV/greeks/OI.
+- Open an option contract in a chart; simple payoff diagram.
+
+### M3: Journal (Tradezella-style)
+- Import: live fills via TWS + Flex Web Service (token + query id); CSV fallback.
+- Group fills into round-trip trades (FIFO), commissions, partial exits.
+- Per trade: notes, tags, setup/playbook, mistakes, rating, planned stop/target -> R-multiple, chart with entry/exit markers.
+- Dashboard: P&L calendar, equity curve, win rate, profit factor, avg win/loss, expectancy, breakdowns by tag/setup/symbol/time of day/weekday.
+- Daily journal (pre-market plan, post-session review).
+
+### M4: News
+- IBKR: providers list, historical headlines per symbol, article viewer.
+- RSS: user-configurable feeds, de-duplicated, filtered by watchlist symbols.
+- News panel linked to the active chart symbol; headline markers on the chart.
+
+## Git workflow
+- **Never commit or push to `main`.** The owner merges into `main` himself, manually or through pull requests.
+- All work goes to the integration branch **`claude/dev`**. If a session starts on another branch, base the work on `origin/claude/dev` (create it from `main` if it doesn't exist yet) and push the approved result to `claude/dev`.
+- Temporary agent branches/worktrees stay local and are never pushed.
+- Commit messages: imperative summary line, then what changed and why.
+
+## Multi-agent workflow (mandatory for every task that changes code)
+
+The main session is the **Integrator**. It is the only agent that talks to the owner, because subagents cannot ask the user questions. Every code-changing task runs through at least these four agents:
+
+| # | Agent | Defined in | Role |
+|---|---|---|---|
+| 1 | Implementer | `.claude/agents/implementer.md` | Implements the functionality as well as possible, with tests |
+| 2 | Security reviewer | `.claude/agents/security-reviewer.md` | Looks for exploitable vulnerabilities in the change and patches them |
+| 3 | Performance optimizer | `.claude/agents/performance-optimizer.md` | Finds operations that can be made faster and optimizes them, with measurements |
+| 4 | Integrator | main session (this file) | Chooses the final version, asks the owner questions, gets approval |
+
+Steps:
+1. **Scope.** The Integrator restates the task, splits it into steps small enough to review, and asks the owner about anything ambiguous before work starts.
+2. **Implement.** Launch the Implementer (worktree isolation) with a precise brief. Commit its result on a local branch.
+3. **Review in parallel.** Launch the Security reviewer and the Performance optimizer at the same time, each in its own worktree based on the Implementer's commit. Each returns separate, self-contained commits, one per finding, with rationale (and benchmark numbers for performance).
+4. **Integrate.** The Integrator reads all three results, checks every proposed patch, resolves conflicts (security wins over speed; correctness wins over both), and assembles the candidate on a local branch. Run `cargo fmt`, `clippy` and the full test suite on it.
+5. **Approval.** Before pushing anything, the Integrator reports to the owner:
+   - what was implemented and how to try it,
+   - each security and performance change, marked **accepted** or **rejected**, with the reason,
+   - open questions and anything the owner must verify on his machine (TWS, visuals).
+   Wait for the owner's explicit approval (or requested changes). Do not push unapproved work.
+6. **Push.** After approval, commit to `claude/dev`, push, and offer to open a pull request from `claude/dev` to `main`.
+
+## Working rules
+- Work milestone by milestone, in small, reviewable commits. Check in with the owner before changing an agreed decision above.
+- Before calling a task done: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- The cloud environment can't reach TWS or show a window: test logic with unit tests (indicators against known reference values, bar aggregation, pacing queue, trade grouping) and run the app against `tenv-mock`. Tell the owner what they need to verify on their own machine with TWS.
+- Pin dependency versions in the workspace `Cargo.toml`; check current crate APIs on docs.rs rather than from memory (`ibapi` and `egui` change often).
+- If an `eframe` build fails for missing system libraries, install them with apt in the session (e.g. `libxkbcommon-dev`, `libwayland-dev`, `libgl1-mesa-dev`) and mention them in the README.
+
+## TWS setup (owner's machine)
+TWS -> Global Configuration -> API -> Settings: enable "ActiveX and Socket Clients", note the socket port (7497 paper / 7496 live), add 127.0.0.1 to trusted IPs. Start with a paper account.
