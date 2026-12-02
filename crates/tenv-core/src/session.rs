@@ -33,6 +33,32 @@ pub const MAX_IB_HOURS_ENTRIES: usize = 1024;
 
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Earliest timestamp (Unix seconds, 1900-01-01T00:00:00Z) that session and aggregation code
+/// treats as real market data.
+pub const MIN_SUPPORTED_TIMESTAMP: i64 = -2_208_988_800;
+/// End (exclusive, Unix seconds, 2200-01-01T00:00:00Z) of the supported timestamp range.
+pub const MAX_SUPPORTED_TIMESTAMP: i64 = 7_258_118_400;
+
+/// `true` if `t` lies in the supported range `[1900-01-01, 2200-01-01)` UTC.
+///
+/// The range is far enough from chrono's representable limits that time-zone conversion and
+/// bucket arithmetic cannot overflow. Inputs outside it (e.g. corrupted timestamps from the TWS
+/// socket) are ignored or rejected instead of panicking.
+pub fn is_supported_time(t: DateTime<Utc>) -> bool {
+    (MIN_SUPPORTED_TIMESTAMP..MAX_SUPPORTED_TIMESTAMP).contains(&t.timestamp())
+}
+
+/// Clamps `t` into the supported range, so calendar code never overflows.
+fn clamp_supported(t: DateTime<Utc>) -> DateTime<Utc> {
+    if is_supported_time(t) {
+        return t;
+    }
+    let s = t
+        .timestamp()
+        .clamp(MIN_SUPPORTED_TIMESTAMP, MAX_SUPPORTED_TIMESTAMP - 1);
+    DateTime::from_timestamp(s, 0).unwrap_or(t)
+}
+
 /// Errors from building or loading session definitions.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
@@ -237,7 +263,10 @@ impl SessionSchedule {
 
     /// The trading date a timestamp belongs to: the date `D` with
     /// `day_start(D) <= t < day_start(D + 1)` (compared in local wall-clock time).
+    ///
+    /// Timestamps outside the supported range ([`is_supported_time`]) are clamped into it.
     pub fn trading_date(&self, t: DateTime<Utc>) -> NaiveDate {
+        let t = clamp_supported(t);
         let local = t.with_timezone(&self.timezone).naive_local();
         let start = self.template.day_start;
         let base = add_days(local.date(), -i64::from(start.day_offset));
@@ -313,6 +342,9 @@ impl SessionSchedule {
     }
 
     fn contains(&self, t: DateTime<Utc>, regular: bool) -> bool {
+        if !is_supported_time(t) {
+            return false;
+        }
         // Check the trading date of `t` and the following one: an override may start a day
         // earlier than the template's day start.
         let date = self.trading_date(t);

@@ -51,8 +51,9 @@ impl Bar {
         Self::new(time, price, price, price, price, size)
     }
 
-    /// `true` if all prices are finite, `low <= open/close <= high` and volume is finite and
-    /// non-negative.
+    /// `true` if all prices are finite, `low <= open/close <= high`, volume is finite and
+    /// non-negative, and `time` is in the supported range
+    /// ([`is_supported_time`](crate::session::is_supported_time)).
     pub fn is_valid(&self) -> bool {
         let finite = [self.open, self.high, self.low, self.close, self.volume]
             .iter()
@@ -63,6 +64,7 @@ impl Bar {
             && self.low <= self.open.min(self.close)
             && self.high >= self.open.max(self.close)
             && self.wap.is_none_or(f64::is_finite)
+            && crate::session::is_supported_time(self.time)
     }
 
     /// Extends this bar with a *later* bar: keeps `time` and `open`, takes `close` from `later`,

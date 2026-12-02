@@ -25,7 +25,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
 
 use crate::bar::Bar;
-use crate::session::{add_days, month_first, next_month_first, week_monday, SessionSchedule};
+use crate::session::{
+    add_days, is_supported_time, month_first, next_month_first, week_monday, SessionSchedule,
+};
 use crate::timeframe::Timeframe;
 
 /// Length of IB real-time bars, the base resolution for [`BarAggregator::push_bar`].
@@ -56,7 +58,16 @@ pub enum AggregateError {
 }
 
 /// Computes the bucket of timeframe `tf` that contains `t` (see the module docs for alignment).
+///
+/// For timestamps outside the supported range ([`is_supported_time`]) a one-second bucket
+/// starting at `t` is returned instead of risking overflow.
 pub fn bucket_for(schedule: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -> Bucket {
+    if !is_supported_time(t) {
+        return Bucket {
+            start: t,
+            end: t.checked_add_signed(Duration::seconds(1)).unwrap_or(t),
+        };
+    }
     let date = schedule.trading_date(t);
     let (start, end) = match tf.intraday_seconds() {
         Some(step) => {
@@ -395,9 +406,10 @@ impl BarAggregator {
     /// Feeds a trade (last price and size). Updates the forming bar provisionally.
     ///
     /// Ticks older than the forming bucket, or inside a 5s slot whose base bar has already been
-    /// received, are ignored. Non-finite prices or sizes are ignored; a negative size counts as 0.
+    /// received, are ignored. Non-finite prices or sizes, and timestamps outside the supported
+    /// range ([`is_supported_time`]), are ignored; a negative size counts as 0.
     pub fn push_tick(&mut self, time: DateTime<Utc>, price: f64, size: f64) -> BarUpdate {
-        if !price.is_finite() || !size.is_finite() {
+        if !price.is_finite() || !size.is_finite() || !is_supported_time(time) {
             return BarUpdate::ignored(self.forming_bar());
         }
         let size = size.max(0.0);
@@ -827,5 +839,41 @@ mod tests {
             resample(&[], Timeframe::Sec5, Timeframe::Min1, &sched),
             Ok(vec![])
         );
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_panic() {
+        let extremes = [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+        let schedules = [
+            SessionSchedule::us_equities(),
+            SessionSchedule::cme_equity_futures(),
+            SessionSchedule::always_open(),
+        ];
+        for s in schedules {
+            let s = Arc::new(s);
+            for t in extremes {
+                let _ = s.trading_date(t);
+                assert!(!s.is_trading(t));
+                assert!(!s.is_regular_hours(t));
+                for tf in Timeframe::ALL {
+                    let _ = bucket_for(&s, tf, t);
+                    let mut agg = BarAggregator::new(s.clone(), tf);
+                    let bar = bar5(t, 1.0, 1.0, 1.0, 1.0, 1.0);
+                    assert!(!agg.push_bar(&bar).changed);
+                    assert!(!agg.push_tick(t, 1.0, 1.0).changed);
+                    assert_eq!(
+                        resample(&[bar], Timeframe::Sec5, tf, &s),
+                        if tf.can_resample_from(Timeframe::Sec5) {
+                            Err(AggregateError::InvalidBar { index: 0 })
+                        } else {
+                            Err(AggregateError::IncompatibleTimeframes {
+                                from: Timeframe::Sec5,
+                                target: tf,
+                            })
+                        }
+                    );
+                }
+            }
+        }
     }
 }
