@@ -61,6 +61,36 @@ fn clamp_supported(t: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(s, 0).unwrap_or(t)
 }
 
+/// Which part of the trading day a bar series covers.
+///
+/// IB's `useRTH` flag: [`Regular`](Self::Regular) series contain only regular-trading-hours data
+/// and their intraday bars are aligned to the regular-hours open (see
+/// [`crate::aggregate`] for the exact bucket rules).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionMode {
+    /// All trading hours including pre- and post-market (IB `useRTH=0`).
+    #[default]
+    Extended,
+    /// Regular trading hours only (IB `useRTH=1`).
+    Regular,
+}
+
+impl SessionMode {
+    /// `Regular` if `regular_hours_only`, else `Extended` (maps protocol flags).
+    pub fn from_regular_hours_only(regular_hours_only: bool) -> Self {
+        if regular_hours_only {
+            SessionMode::Regular
+        } else {
+            SessionMode::Extended
+        }
+    }
+
+    /// `true` for [`SessionMode::Regular`].
+    pub fn is_regular(self) -> bool {
+        self == SessionMode::Regular
+    }
+}
+
 /// Errors from building or loading session definitions.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
@@ -339,6 +369,27 @@ impl SessionSchedule {
                     regular: conv(&self.template.regular),
                 })
             }
+        }
+    }
+
+    /// Regular-hours intervals of trading date `date` (IB `liquidHours` overrides take
+    /// precedence over the template); empty if there is no session. Cheaper than
+    /// [`trading_day`](Self::trading_day) because extended-hours spans are not converted.
+    pub fn regular_spans(&self, date: NaiveDate) -> Vec<UtcSpan> {
+        match self.overrides.get(&date) {
+            Some(DayOverride::Closed) => Vec::new(),
+            Some(DayOverride::Hours { regular, .. }) => regular.clone(),
+            None if self.template_trades_on(date) => self
+                .template
+                .regular
+                .iter()
+                .map(|s| UtcSpan {
+                    start: self.local_to_utc(date, s.start),
+                    end: self.local_to_utc(date, s.end),
+                })
+                .filter(|s| s.start < s.end)
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -966,5 +1017,43 @@ mod tests {
         assert_eq!(month_first(date(2026, 12, 6)), date(2026, 12, 1));
         assert_eq!(next_month_first(date(2026, 12, 6)), date(2027, 1, 1));
         assert!(is_weekend(Weekday::Sun));
+    }
+
+    #[test]
+    fn regular_spans_use_overrides_and_template() {
+        let mut s = SessionSchedule::us_equities();
+        let th = "20261126:CLOSED;20261127:0400-20261127:1700";
+        let lh = "20261126:CLOSED;20261127:0930-20261127:1300";
+        s.apply_ib_hours(th, lh).unwrap();
+        // Template day (EST): 09:30-16:00.
+        let mon = s.regular_spans(date(2026, 11, 23));
+        assert_eq!(
+            mon,
+            vec![UtcSpan {
+                start: utc(2026, 11, 23, 14, 30),
+                end: utc(2026, 11, 23, 21, 0)
+            }]
+        );
+        assert_eq!(mon, s.trading_day(date(2026, 11, 23)).unwrap().regular);
+        // Holiday, weekend and early close.
+        assert!(s.regular_spans(date(2026, 11, 26)).is_empty());
+        assert!(s.regular_spans(date(2026, 11, 28)).is_empty());
+        assert_eq!(
+            s.regular_spans(date(2026, 11, 27)),
+            vec![UtcSpan {
+                start: utc(2026, 11, 27, 14, 30),
+                end: utc(2026, 11, 27, 18, 0)
+            }]
+        );
+    }
+
+    #[test]
+    fn session_mode_from_flag() {
+        assert_eq!(SessionMode::default(), SessionMode::Extended);
+        assert_eq!(
+            SessionMode::from_regular_hours_only(true),
+            SessionMode::Regular
+        );
+        assert!(!SessionMode::from_regular_hours_only(false).is_regular());
     }
 }

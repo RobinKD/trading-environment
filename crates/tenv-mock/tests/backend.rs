@@ -804,3 +804,151 @@ fn runs_on_spawned_backend_thread() {
     }
     h.shutdown(StdDuration::from_secs(5)).unwrap();
 }
+
+/// First bar stamp of each trading date (in New York) in `bars`.
+fn first_per_day(bars: &[Bar]) -> Vec<DateTime<Utc>> {
+    let ny = tenv_core::SessionSchedule::us_equities().timezone();
+    let mut out: Vec<DateTime<Utc>> = Vec::new();
+    for b in bars {
+        let day = b.time.with_timezone(&ny).date_naive();
+        if out.last().map(|t| t.with_timezone(&ny).date_naive()) != Some(day) {
+            out.push(b.time);
+        }
+    }
+    out
+}
+
+#[tokio::test(start_paused = true)]
+async fn rth_history_is_aligned_to_regular_open() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let sched = tenv_core::SessionSchedule::us_equities();
+    let ny = tenv_core::SessionSchedule::us_equities().timezone();
+    let range = |d| HistoryRange::EndDuration {
+        end: None,
+        duration: d,
+    };
+    let mut req = hist(aapl(), Timeframe::Hour1, range(HistoryDuration::Days(5)));
+    req.regular_hours_only = true;
+    let rth = history(&mut h, req.clone()).await.unwrap();
+    let firsts = first_per_day(&rth);
+    assert!(firsts.len() >= 3, "{firsts:?}");
+    // The window starts Thursday 10:00, so skip the first (cut) day.
+    for t in &firsts[1..] {
+        let local = t.with_timezone(&ny).time();
+        assert_eq!(local, chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap());
+    }
+    assert!(rth.iter().all(|b| sched.is_regular_hours(b.time)));
+    // Monday 2026-06-15 (a full day): 09:30, 10:00, 11:00, ..., 15:00 ET.
+    let monday: Vec<DateTime<Utc>> = rth
+        .iter()
+        .map(|b| b.time)
+        .filter(|t| {
+            t.with_timezone(&ny).date_naive() == tuesday_10am().date_naive().pred_opt().unwrap()
+        })
+        .collect();
+    let mut expected = vec![Utc.with_ymd_and_hms(2026, 6, 15, 13, 30, 0).unwrap()];
+    expected.extend((14..20).map(|hh| Utc.with_ymd_and_hms(2026, 6, 15, hh, 0, 0).unwrap()));
+    assert_eq!(monday, expected);
+    // The 09:30 bar aggregates exactly the RTH minutes 09:30-09:59.
+    let mut mreq = hist(
+        aapl(),
+        Timeframe::Min1,
+        HistoryRange::EndDuration {
+            end: Some(Utc.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap()),
+            duration: HistoryDuration::Seconds(3600),
+        },
+    );
+    mreq.regular_hours_only = true;
+    let minutes = history(&mut h, mreq).await.unwrap();
+    assert_eq!(minutes.len(), 30);
+    let first = rth.iter().find(|b| b.time == expected[0]).unwrap();
+    assert_eq!(first.open, minutes[0].open);
+    assert_eq!(first.close, minutes[29].close);
+    assert_eq!(first.volume, minutes.iter().map(|b| b.volume).sum::<f64>());
+
+    // Extended hours keep the clock grid: the day starts 04:00 and 09:00 is a full-hour bar.
+    req.regular_hours_only = false;
+    let ext = history(&mut h, req).await.unwrap();
+    for t in first_per_day(&ext).into_iter().skip(1) {
+        assert_eq!(
+            t.with_timezone(&ny).time(),
+            chrono::NaiveTime::from_hms_opt(4, 0, 0).unwrap()
+        );
+    }
+    assert!(ext
+        .iter()
+        .any(|b| b.time == Utc.with_ymd_and_hms(2026, 6, 15, 13, 0, 0).unwrap()));
+
+    // RTH daily (and weekly) bars are stamped at the 09:30 open.
+    let mut dreq = hist(aapl(), Timeframe::Day1, range(HistoryDuration::Days(10)));
+    dreq.regular_hours_only = true;
+    let daily = history(&mut h, dreq.clone()).await.unwrap();
+    assert!(!daily.is_empty());
+    for b in &daily {
+        let open = sched.regular_spans(sched.trading_date(b.time))[0].start;
+        assert_eq!(b.time, open);
+    }
+    dreq.timeframe = Timeframe::Week1;
+    dreq.range = range(HistoryDuration::Weeks(3));
+    let weekly = history(&mut h, dreq).await.unwrap();
+    assert_eq!(
+        weekly.last().unwrap().time,
+        Utc.with_ymd_and_hms(2026, 6, 15, 13, 30, 0).unwrap()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rth_bar_subscription_is_aligned_to_regular_open() {
+    // Tuesday 09:45 EDT: the RTH 1h bar started at 09:30, the extended one at 09:00.
+    let now = tuesday_10am() - Duration::minutes(15);
+    let (mut h, _task) = start(config(now));
+    connect(&mut h).await;
+    let mut forming = Vec::new();
+    for regular_hours_only in [true, false] {
+        let id = h.next_request_id();
+        h.send(Command::SubscribeBars {
+            req_id: id,
+            contract: aapl(),
+            timeframe: Timeframe::Hour1,
+            regular_hours_only,
+        })
+        .unwrap();
+        match expect(
+            &mut h,
+            |e| matches!(e, Event::Bars { req_id, .. } if *req_id == id),
+        )
+        .await
+        {
+            Event::Bars { update, .. } => forming.push(update.forming.expect("forming bar")),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        forming[0].time,
+        Utc.with_ymd_and_hms(2026, 6, 16, 13, 30, 0).unwrap()
+    );
+    assert_eq!(
+        forming[1].time,
+        Utc.with_ymd_and_hms(2026, 6, 16, 13, 0, 0).unwrap()
+    );
+    assert!(
+        forming[1].volume > forming[0].volume,
+        "extended bar includes pre-market"
+    );
+    // The RTH forming bar matches the partial RTH history bar at the same moment.
+    let mut req = hist(
+        aapl(),
+        Timeframe::Hour1,
+        HistoryRange::EndDuration {
+            end: Some(now),
+            duration: HistoryDuration::Seconds(3600),
+        },
+    );
+    req.regular_hours_only = true;
+    let bars = history(&mut h, req).await.unwrap();
+    let last = bars.last().unwrap();
+    assert_eq!(last.time, forming[0].time);
+    assert_eq!(last.open, forming[0].open);
+    assert_eq!(last.volume, forming[0].volume);
+}

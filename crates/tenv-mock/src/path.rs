@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
-use tenv_core::{resample, Bar, Timeframe};
+use tenv_core::{bucket_for, resample, Bar, SessionMode, Timeframe};
 
 use crate::rng::{hash_str, seed_of, Rng};
 use crate::universe::Instrument;
@@ -388,7 +388,8 @@ impl PathGen {
                 }
             }
             acc.map(|mut a| {
-                a.time = inst.schedule.day_start_utc(date);
+                let mode = SessionMode::from_regular_hours_only(regular_only);
+                a.time = bucket_for(&inst.schedule, Timeframe::Day1, mode, a.time).start;
                 a
             })
         });
@@ -417,9 +418,13 @@ impl PathGen {
             } else {
                 let start = inst.schedule.day_start_utc(d);
                 let partial = self.intraday(idx, inst, start, now, Timeframe::Min1, regular_only);
-                if let Ok(mut bars) =
-                    resample(&partial, Timeframe::Sec5, Timeframe::Day1, &inst.schedule)
-                {
+                if let Ok(mut bars) = resample(
+                    &partial,
+                    Timeframe::Sec5,
+                    Timeframe::Day1,
+                    &inst.schedule,
+                    SessionMode::from_regular_hours_only(regular_only),
+                ) {
                     out.append(&mut bars);
                 }
             }

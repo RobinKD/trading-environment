@@ -33,8 +33,8 @@ pub use protocol::{
 };
 pub use quote::Quote;
 pub use session::{
-    is_supported_time, DayOverride, DayTime, LocalSpan, SessionError, SessionSchedule, TradingDay,
-    UtcSpan, WeeklyTemplate,
+    is_supported_time, DayOverride, DayTime, LocalSpan, SessionError, SessionMode, SessionSchedule,
+    TradingDay, UtcSpan, WeeklyTemplate,
 };
 pub use subscription::{
     Acquire, DataKind, LineKey, Release, SubscriptionError, SubscriptionRegistry,

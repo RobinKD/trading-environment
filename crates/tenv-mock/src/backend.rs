@@ -8,7 +8,8 @@ use tenv_core::{
     bucket_for, resample, Acquire, BackendContext, BackendError, BackendKind, Bar, BarAggregator,
     BarUpdate, Command, ConnectionState, ContractRef, DataKind, Event, EventSink, HistoryRange,
     HistoryRequest, LineKey, MarketDataBackend, MarketDataType, Quote, Release, RequestId,
-    SessionSchedule, SubscriptionError, SubscriptionRegistry, Timeframe, DEFAULT_LINE_LIMIT,
+    SessionMode, SessionSchedule, SubscriptionError, SubscriptionRegistry, Timeframe,
+    DEFAULT_LINE_LIMIT,
 };
 
 use crate::path::{epoch, PathGen};
@@ -518,8 +519,9 @@ impl Engine {
         te: DateTime<Utc>,
         regular_only: bool,
     ) -> BarAggregator {
-        let mut agg = BarAggregator::new(inst.schedule.clone(), tf);
-        let bucket = bucket_for(&inst.schedule, tf, te);
+        let mode = SessionMode::from_regular_hours_only(regular_only);
+        let mut agg = BarAggregator::new(inst.schedule.clone(), tf, mode);
+        let bucket = bucket_for(&inst.schedule, tf, mode, te);
         let seed = self.gen.intraday(
             idx,
             inst,
@@ -812,7 +814,8 @@ impl Engine {
             return Ok(Vec::new());
         }
         let sched: &Arc<SessionSchedule> = &inst.schedule;
-        let aligned = bucket_for(sched, tf, start).start;
+        let mode = SessionMode::from_regular_hours_only(regular_only);
+        let aligned = bucket_for(sched, tf, mode, start).start;
         let to_invalid = |e: tenv_core::AggregateError| invalid(e.to_string());
         let mut bars = if tf.is_intraday() {
             let base = if tf == Timeframe::Sec5 {
@@ -826,7 +829,7 @@ impl Engine {
             if tf == Timeframe::Sec5 {
                 raw
             } else {
-                resample(&raw, Timeframe::Sec5, tf, sched).map_err(to_invalid)?
+                resample(&raw, Timeframe::Sec5, tf, sched, mode).map_err(to_invalid)?
             }
         } else {
             let first = sched.trading_date(aligned);
@@ -837,7 +840,7 @@ impl Engine {
             if tf == Timeframe::Day1 {
                 daily
             } else {
-                resample(&daily, Timeframe::Day1, tf, sched).map_err(to_invalid)?
+                resample(&daily, Timeframe::Day1, tf, sched, mode).map_err(to_invalid)?
             }
         };
         bars.retain(|b| b.time >= aligned && b.time < end);

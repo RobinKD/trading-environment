@@ -7,8 +7,18 @@
 //!   never crosses a trading-day boundary: it is clipped to the trading day's start and end. The
 //!   first bucket of a session can therefore be **partial** and is stamped with the clipped start
 //!   (e.g. a 4h bucket of a CME future that would start at 16:00 CT starts at the 17:00 CT day
-//!   start). When a session opens off the grid (US stocks RTH 09:30 with 1h bars), the bucket is
-//!   still the clock-aligned 09:00–10:00 one; only trading-day boundaries clip.
+//!   start). In [`SessionMode::Extended`], when a session opens off the grid (US stocks RTH 09:30
+//!   with 1h bars), the bucket is still the clock-aligned 09:00–10:00 one; only trading-day
+//!   boundaries clip.
+//! - In [`SessionMode::Regular`] (RTH-only series, IB `useRTH=1`) intraday buckets are
+//!   additionally clipped at every regular-session boundary of the trading day (the
+//!   [`SessionSchedule::regular_spans`], so IB `liquidHours` overrides such as early closes apply).
+//!   The first bucket therefore starts at the RTH open and the last one ends at the RTH close:
+//!   US stocks 1h = 09:30–10:00 (stamped 09:30), 10:00–11:00, …, 15:00–16:00, matching IB. The
+//!   local clock grid is kept in between. Timestamps outside regular hours are not part of an
+//!   RTH series (callers filter them out), but still get a well-defined bucket: the clock bucket
+//!   clipped to the non-regular segment they fall in (e.g. 09:00–09:30 pre-market), so buckets
+//!   still partition time and never straddle an RTH boundary.
 //! - On a DST fall-back day the repeated local hour forms two distinct buckets; a bucket that
 //!   contains a transition is longer/shorter in real time than its nominal length.
 //! - **Daily** = one trading day per the session's day start (e.g. CME futures from 17:00 CT of
@@ -17,6 +27,12 @@
 //! - **Monthly** = the calendar month of the trading date.
 //! - Daily and longer bars are stamped with the template start of the period's first calendar
 //!   trading date (stable even when that date is a holiday).
+//! - In [`SessionMode::Regular`], daily and longer buckets instead start at the regular-hours
+//!   open of the period's first calendar trading date (its first regular span, override-aware;
+//!   the template's RTH open if that date has no session), so an RTH daily bar of US stocks is
+//!   stamped 09:30 ET and one of CME futures 08:30 CT on the trading date. The bucket still ends
+//!   at the next period's trading-day start. Data between the period's day start and that RTH
+//!   open (pre-market of the first day) forms its own bucket, never part of an RTH series.
 //! - Gaps produce no bars: buckets exist only when data falls into them.
 
 use std::collections::BTreeMap;
@@ -29,7 +45,8 @@ use chrono_tz::Tz;
 
 use crate::bar::Bar;
 use crate::session::{
-    add_days, is_supported_time, month_first, next_month_first, week_monday, SessionSchedule,
+    add_days, is_supported_time, month_first, next_month_first, week_monday, SessionMode,
+    SessionSchedule, UtcSpan,
 };
 use crate::timeframe::Timeframe;
 
@@ -60,18 +77,35 @@ pub enum AggregateError {
     InvalidBar { index: usize },
 }
 
-/// Computes the bucket of timeframe `tf` that contains `t` (see the module docs for alignment).
+/// Computes the bucket of timeframe `tf` that contains `t` in session mode `mode` (see the
+/// module docs for alignment).
 ///
 /// For timestamps outside the supported range ([`is_supported_time`]) a one-second bucket
 /// starting at `t` is returned instead of risking overflow.
-pub fn bucket_for(schedule: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -> Bucket {
+pub fn bucket_for(
+    schedule: &SessionSchedule,
+    tf: Timeframe,
+    mode: SessionMode,
+    t: DateTime<Utc>,
+) -> Bucket {
+    bucket_guarded(schedule, tf, mode, t, &mut BucketCache::default())
+}
+
+/// [`bucket_for`] reusing `cache` (which must only ever be used with one schedule).
+fn bucket_guarded(
+    schedule: &SessionSchedule,
+    tf: Timeframe,
+    mode: SessionMode,
+    t: DateTime<Utc>,
+    cache: &mut BucketCache,
+) -> Bucket {
     if !is_supported_time(t) {
         return Bucket {
             start: t,
             end: t.checked_add_signed(Duration::seconds(1)).unwrap_or(t),
         };
     }
-    bucket_cached(schedule, tf, t, &mut DayStartCache::default())
+    bucket_cached(schedule, tf, mode, t, cache)
 }
 
 /// Remembers the last two [`SessionSchedule::day_start_utc`] results. Consecutive buckets of a
@@ -95,22 +129,68 @@ impl DayStartCache {
     }
 }
 
-/// [`bucket_for`] with memoized trading-day starts (same result for any cache contents, as
-/// long as the cache is only used with one schedule).
+/// Memoized calendar lookups for bucket computation: trading-day starts and (for
+/// [`SessionMode::Regular`]) the regular spans of the most recent trading date.
+#[derive(Debug, Clone, Default)]
+struct BucketCache {
+    days: DayStartCache,
+    regular: Option<(NaiveDate, Vec<UtcSpan>)>,
+}
+
+impl BucketCache {
+    fn regular_spans(&mut self, schedule: &SessionSchedule, date: NaiveDate) -> &[UtcSpan] {
+        if self.regular.as_ref().is_none_or(|(d, _)| *d != date) {
+            self.regular = Some((date, schedule.regular_spans(date)));
+        }
+        self.regular
+            .as_ref()
+            .map_or(&[], |(_, spans)| spans.as_slice())
+    }
+
+    /// Regular-hours open used as the start of RTH daily and longer buckets beginning on
+    /// `date`: the first regular span of `date`, else the template's RTH open, else `None`.
+    fn regular_open(
+        &mut self,
+        schedule: &SessionSchedule,
+        date: NaiveDate,
+    ) -> Option<DateTime<Utc>> {
+        if let Some(span) = self.regular_spans(schedule, date).first() {
+            return Some(span.start);
+        }
+        let first = schedule.template().regular.first()?;
+        Some(schedule.local_to_utc(date, first.start))
+    }
+}
+
+/// [`bucket_for`] with memoized calendar lookups (same result for any cache contents, as long
+/// as the cache is only used with one schedule). `t` must be supported ([`is_supported_time`]).
 fn bucket_cached(
     schedule: &SessionSchedule,
     tf: Timeframe,
+    mode: SessionMode,
     t: DateTime<Utc>,
-    days: &mut DayStartCache,
+    cache: &mut BucketCache,
 ) -> Bucket {
     let local_t = t.with_timezone(&schedule.timezone());
     let date = schedule.trading_date_of_local(local_t.naive_local());
     let (start, end) = match tf.intraday_seconds() {
         Some(step) => {
-            let day_start = days.get(schedule, date);
-            let day_end = days.get(schedule, add_days(date, 1));
+            let mut lo = cache.days.get(schedule, date);
+            let mut hi = cache.days.get(schedule, add_days(date, 1));
+            if mode.is_regular() {
+                // Clip to the segment between the regular-session boundaries around `t`.
+                for span in cache.regular_spans(schedule, date) {
+                    for b in [span.start, span.end] {
+                        if b <= t {
+                            lo = lo.max(b);
+                        } else {
+                            hi = hi.min(b);
+                        }
+                    }
+                }
+            }
             let (s, e) = clock_bucket(&local_t, t, i64::from(step));
-            (s.max(day_start), e.min(day_end))
+            (s.max(lo), e.min(hi))
         }
         None => {
             let (first, next) = match tf {
@@ -121,7 +201,19 @@ fn bucket_cached(
                 Timeframe::Month1 => (month_first(date), next_month_first(date)),
                 _ => (date, add_days(date, 1)),
             };
-            (days.get(schedule, first), days.get(schedule, next))
+            let mut start = cache.days.get(schedule, first);
+            let mut end = cache.days.get(schedule, next);
+            if mode.is_regular() {
+                if let Some(open) = cache.regular_open(schedule, first) {
+                    let open = open.clamp(start, end);
+                    if open <= t {
+                        start = open;
+                    } else {
+                        end = open;
+                    }
+                }
+            }
+            (start, end)
         }
     };
     if start <= t && t < end {
@@ -204,15 +296,19 @@ fn resolve_bound(
     }
 }
 
-/// Resamples a time-sorted bar series of `source` timeframe into `target` buckets.
+/// Resamples a time-sorted bar series of `source` timeframe into `target` buckets of session
+/// mode `mode`.
 ///
-/// Output bars are stamped with their bucket start. Bars must be strictly increasing in time and
+/// Output bars are stamped with their bucket start. For [`SessionMode::Regular`] the input
+/// should contain regular-hours bars only (bars outside RTH form their own buckets, see the
+/// module docs). Bars must be strictly increasing in time and
 /// valid; `target` must be buildable from `source` ([`Timeframe::can_resample_from`]).
 pub fn resample(
     bars: &[Bar],
     source: Timeframe,
     target: Timeframe,
     schedule: &SessionSchedule,
+    mode: SessionMode,
 ) -> Result<Vec<Bar>, AggregateError> {
     if !target.can_resample_from(source) {
         return Err(AggregateError::IncompatibleTimeframes {
@@ -222,7 +318,7 @@ pub fn resample(
     }
     let mut out: Vec<Bar> = Vec::new();
     let mut current: Option<(Bucket, Bar)> = None;
-    let mut days = DayStartCache::default();
+    let mut cache = BucketCache::default();
     for (index, bar) in bars.iter().enumerate() {
         if !bar.is_valid() {
             return Err(AggregateError::InvalidBar { index });
@@ -236,7 +332,8 @@ pub fn resample(
                 if let Some((_, done)) = current.take() {
                     out.push(done);
                 }
-                let bucket = bucket_cached(schedule, target, bar.time, &mut days);
+                // `bar.is_valid()` guarantees a supported timestamp.
+                let bucket = bucket_cached(schedule, target, mode, bar.time, &mut cache);
                 let mut first = *bar;
                 first.time = bucket.start;
                 current = Some((bucket, first));
@@ -311,20 +408,28 @@ impl Forming {
 /// bar covering those ticks arrives it *replaces* them, so volume is never double counted. Call
 /// [`on_time`](Self::on_time) periodically to close a bar whose bucket has ended without new
 /// data (e.g. at the session close).
+///
+/// In [`SessionMode::Regular`] the caller feeds regular-hours data only; buckets then follow the
+/// RTH alignment described in the module docs, identical to [`resample`] with the same mode.
 #[derive(Debug, Clone)]
 pub struct BarAggregator {
     schedule: Arc<SessionSchedule>,
     timeframe: Timeframe,
+    mode: SessionMode,
+    /// Calendar lookups for `schedule` only.
+    cache: BucketCache,
     forming: Option<Forming>,
     /// End of the last closed bucket; older data is ignored.
     closed_until: Option<DateTime<Utc>>,
 }
 
 impl BarAggregator {
-    pub fn new(schedule: Arc<SessionSchedule>, timeframe: Timeframe) -> Self {
+    pub fn new(schedule: Arc<SessionSchedule>, timeframe: Timeframe, mode: SessionMode) -> Self {
         Self {
             schedule,
             timeframe,
+            mode,
+            cache: BucketCache::default(),
             forming: None,
             closed_until: None,
         }
@@ -332,6 +437,10 @@ impl BarAggregator {
 
     pub fn timeframe(&self) -> Timeframe {
         self.timeframe
+    }
+
+    pub fn mode(&self) -> SessionMode {
+        self.mode
     }
 
     pub fn schedule(&self) -> &Arc<SessionSchedule> {
@@ -385,7 +494,13 @@ impl BarAggregator {
                 closed.push(b);
             }
         }
-        let bucket = bucket_for(&self.schedule, self.timeframe, t);
+        let bucket = bucket_guarded(
+            &self.schedule,
+            self.timeframe,
+            self.mode,
+            t,
+            &mut self.cache,
+        );
         self.forming = Some(Forming {
             bucket,
             committed: None,
@@ -516,14 +631,29 @@ mod tests {
     fn hourly_buckets_align_to_local_clock() {
         let s = SessionSchedule::us_equities();
         // 2026-06-16 10:17 EDT = 14:17 UTC.
-        let b = bucket_for(&s, Timeframe::Hour1, utc(2026, 6, 16, 14, 17, 0));
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour1,
+            SessionMode::Extended,
+            utc(2026, 6, 16, 14, 17, 0),
+        );
         assert_eq!(b.start, utc(2026, 6, 16, 14, 0, 0));
         assert_eq!(b.end, utc(2026, 6, 16, 15, 0, 0));
         // RTH open 09:30 falls in the clock-aligned 09:00 bucket.
-        let b = bucket_for(&s, Timeframe::Hour1, utc(2026, 6, 16, 13, 30, 0));
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour1,
+            SessionMode::Extended,
+            utc(2026, 6, 16, 13, 30, 0),
+        );
         assert_eq!(b.start, utc(2026, 6, 16, 13, 0, 0));
         // 4h buckets: 04:00-08:00, 08:00-12:00 local.
-        let b = bucket_for(&s, Timeframe::Hour4, utc(2026, 6, 16, 13, 30, 0));
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour4,
+            SessionMode::Extended,
+            utc(2026, 6, 16, 13, 30, 0),
+        );
         assert_eq!(b.start, utc(2026, 6, 16, 12, 0, 0));
         assert_eq!(b.end, utc(2026, 6, 16, 16, 0, 0));
     }
@@ -532,12 +662,22 @@ mod tests {
     fn first_bucket_of_futures_session_is_clipped() {
         let s = SessionSchedule::cme_equity_futures();
         // Sunday 17:30 CDT = 22:30 UTC. Clock 4h bucket would be 16:00-20:00 CDT; clipped to 17:00.
-        let b = bucket_for(&s, Timeframe::Hour4, utc(2026, 6, 14, 22, 30, 0));
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour4,
+            SessionMode::Extended,
+            utc(2026, 6, 14, 22, 30, 0),
+        );
         assert_eq!(b.start, utc(2026, 6, 14, 22, 0, 0));
         assert_eq!(b.end, utc(2026, 6, 15, 1, 0, 0));
         // Monday 16:30 CDT is in the break; its bucket belongs to the old day and is clipped at
         // 17:00 (day boundary).
-        let b = bucket_for(&s, Timeframe::Hour4, utc(2026, 6, 15, 21, 30, 0));
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour4,
+            SessionMode::Extended,
+            utc(2026, 6, 15, 21, 30, 0),
+        );
         assert_eq!(b.start, utc(2026, 6, 15, 21, 0, 0));
         assert_eq!(b.end, utc(2026, 6, 15, 22, 0, 0));
     }
@@ -547,36 +687,48 @@ mod tests {
         let s = SessionSchedule::cme_equity_futures();
         // Sunday 18:00 CDT belongs to Monday 2026-06-15.
         let t = utc(2026, 6, 14, 23, 0, 0);
-        let d = bucket_for(&s, Timeframe::Day1, t);
+        let d = bucket_for(&s, Timeframe::Day1, SessionMode::Extended, t);
         assert_eq!(d.start, utc(2026, 6, 14, 22, 0, 0));
         assert_eq!(d.end, utc(2026, 6, 15, 22, 0, 0));
-        let w = bucket_for(&s, Timeframe::Week1, t);
+        let w = bucket_for(&s, Timeframe::Week1, SessionMode::Extended, t);
         assert_eq!(w.start, utc(2026, 6, 14, 22, 0, 0)); // Monday's day start
         assert_eq!(w.end, utc(2026, 6, 21, 22, 0, 0));
         // 2026-06-30 18:00 CDT belongs to July 1 -> July bucket.
-        let m = bucket_for(&s, Timeframe::Month1, utc(2026, 6, 30, 23, 0, 0));
+        let m = bucket_for(
+            &s,
+            Timeframe::Month1,
+            SessionMode::Extended,
+            utc(2026, 6, 30, 23, 0, 0),
+        );
         assert_eq!(m.start, utc(2026, 6, 30, 22, 0, 0));
         assert_eq!(m.end, utc(2026, 7, 31, 22, 0, 0));
     }
 
     #[test]
     fn resample_matches_uncached_bucket_for() {
-        // `resample` memoizes day starts; it must group exactly like per-bar `bucket_for`,
-        // including across DST changes (New York and Lord Howe's 30-minute shift).
+        // `resample` memoizes calendar lookups; it must group exactly like per-bar
+        // `bucket_for` in both modes, including across DST changes (New York and Lord Howe's
+        // 30-minute shift) and with IB early-close overrides.
         let tmpl = SessionSchedule::always_open().template().clone();
         let schedules = [
             SessionSchedule::us_equities(),
             SessionSchedule::cme_equity_futures(),
             SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl.clone()).unwrap(),
             SessionSchedule::new("lh24", chrono_tz::Australia::Lord_Howe, tmpl).unwrap(),
+            ny_rth_overnight(),
+            stocks_with_early_close(),
         ];
         let starts = [
             utc(2026, 3, 6, 0, 0, 0),
             utc(2026, 4, 3, 0, 0, 0),
             utc(2026, 10, 2, 0, 0, 0),
             utc(2026, 10, 30, 0, 0, 0),
+            utc(2026, 11, 25, 0, 0, 0),
         ];
-        for s in &schedules {
+        for (s, mode) in schedules
+            .iter()
+            .flat_map(|s| [SessionMode::Extended, SessionMode::Regular].map(|m| (s, m)))
+        {
             for start in starts {
                 let bars: Vec<Bar> = (0..(4 * 24 * 60 / 7))
                     .map(|i| bar5(start + Duration::minutes(7 * i), 1.0, 2.0, 0.5, 1.5, 1.0))
@@ -600,7 +752,7 @@ mod tests {
                                 }
                             }
                             _ => {
-                                let k = bucket_for(s, tf, b.time);
+                                let k = bucket_for(s, tf, mode, b.time);
                                 let mut first = *b;
                                 first.time = k.start;
                                 expected.push(first);
@@ -608,8 +760,8 @@ mod tests {
                             }
                         }
                     }
-                    let got = resample(&bars, Timeframe::Min1, tf, s).unwrap();
-                    assert_eq!(got, expected, "{} {tf} from {start}", s.name());
+                    let got = resample(&bars, Timeframe::Min1, tf, s, mode).unwrap();
+                    assert_eq!(got, expected, "{} {mode:?} {tf} from {start}", s.name());
                 }
             }
         }
@@ -621,18 +773,38 @@ mod tests {
         let tmpl = SessionSchedule::always_open().template().clone();
         let s = SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl).unwrap();
         // 2026-11-01: 01:30 EDT = 05:30 UTC, 01:30 EST = 06:30 UTC.
-        let a = bucket_for(&s, Timeframe::Hour1, utc(2026, 11, 1, 5, 30, 0));
-        let b = bucket_for(&s, Timeframe::Hour1, utc(2026, 11, 1, 6, 30, 0));
+        let a = bucket_for(
+            &s,
+            Timeframe::Hour1,
+            SessionMode::Extended,
+            utc(2026, 11, 1, 5, 30, 0),
+        );
+        let b = bucket_for(
+            &s,
+            Timeframe::Hour1,
+            SessionMode::Extended,
+            utc(2026, 11, 1, 6, 30, 0),
+        );
         assert_eq!(a.start, utc(2026, 11, 1, 5, 0, 0));
         assert_eq!(a.end, utc(2026, 11, 1, 6, 0, 0));
         assert_eq!(b.start, utc(2026, 11, 1, 6, 0, 0));
         assert_eq!(b.end, utc(2026, 11, 1, 7, 0, 0));
         // Spring forward 2026-03-08: 4h bucket 00:00-04:00 local is 3 real hours.
-        let c = bucket_for(&s, Timeframe::Hour4, utc(2026, 3, 8, 7, 30, 0)); // 03:30 EDT
+        let c = bucket_for(
+            &s,
+            Timeframe::Hour4,
+            SessionMode::Extended,
+            utc(2026, 3, 8, 7, 30, 0),
+        ); // 03:30 EDT
         assert_eq!(c.start, utc(2026, 3, 8, 5, 0, 0)); // 00:00 EST
         assert_eq!(c.end, utc(2026, 3, 8, 8, 0, 0)); // 04:00 EDT
                                                      // Daily bucket on the fall-back day is 25h long.
-        let d = bucket_for(&s, Timeframe::Day1, utc(2026, 11, 1, 12, 0, 0));
+        let d = bucket_for(
+            &s,
+            Timeframe::Day1,
+            SessionMode::Extended,
+            utc(2026, 11, 1, 12, 0, 0),
+        );
         assert_eq!(d.end - d.start, Duration::hours(25));
     }
 
@@ -643,21 +815,37 @@ mod tests {
             SessionSchedule::new("ny24", chrono_tz::America::New_York, tmpl).unwrap(),
             SessionSchedule::cme_equity_futures(),
             SessionSchedule::us_equities(),
+            ny_rth_overnight(),
+            stocks_with_early_close(),
         ];
-        for s in &schedules {
+        for (s, mode) in schedules
+            .iter()
+            .flat_map(|s| [SessionMode::Extended, SessionMode::Regular].map(|m| (s, m)))
+        {
             for (start, end) in [
                 (utc(2026, 3, 6, 0, 0, 0), utc(2026, 3, 10, 0, 0, 0)),
                 (utc(2026, 10, 30, 0, 0, 0), utc(2026, 11, 3, 0, 0, 0)),
+                (utc(2026, 11, 26, 0, 0, 0), utc(2026, 11, 28, 0, 0, 0)),
             ] {
                 for tf in Timeframe::ALL {
                     let mut t = start;
                     let mut prev: Option<Bucket> = None;
                     while t < end {
-                        let b = bucket_for(s, tf, t);
-                        assert!(b.contains(t), "{} {tf} {t}: {b:?}", s.name());
+                        let b = bucket_for(s, tf, mode, t);
+                        let ctx = || format!("{} {mode:?} {tf} {t}: {prev:?} -> {b:?}", s.name());
+                        assert!(b.contains(t), "{}", ctx());
+                        if mode.is_regular() && tf.is_intraday() {
+                            // No intraday RTH bucket straddles a regular-session boundary.
+                            assert_eq!(
+                                s.is_regular_hours(b.start),
+                                s.is_regular_hours(t),
+                                "{}",
+                                ctx()
+                            );
+                        }
                         if let Some(p) = prev {
                             if p != b {
-                                assert!(b.start >= p.end, "{} {tf} {t}: {p:?} -> {b:?}", s.name());
+                                assert!(b.start >= p.end, "{}", ctx());
                             }
                         }
                         prev = Some(b);
@@ -670,7 +858,7 @@ mod tests {
 
     #[test]
     fn aggregator_builds_minute_bars_from_5s_bars() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         let mut last = BarUpdate::default();
         for i in 0..12 {
@@ -704,7 +892,7 @@ mod tests {
 
     #[test]
     fn next_bucket_closes_previous_and_gaps_do_not_fabricate() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_bar(&bar5(t0, 10.0, 11.0, 9.0, 10.5, 1.0));
         // Next data 3 minutes later: one closed bar, no empty bars in between.
@@ -723,7 +911,7 @@ mod tests {
 
     #[test]
     fn sparse_bar_can_close_two_buckets() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_bar(&bar5(t0, 10.0, 10.0, 10.0, 10.0, 1.0));
         let u = agg.push_bar(&bar5(
@@ -742,7 +930,7 @@ mod tests {
 
     #[test]
     fn ticks_are_replaced_by_base_bar() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         let u = agg.push_tick(t0 + Duration::seconds(1), 100.0, 5.0);
         assert!(u.changed && u.closed.is_empty());
@@ -779,7 +967,7 @@ mod tests {
 
     #[test]
     fn tick_in_new_bucket_closes_forming() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Min1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 14, 0, 0);
         agg.push_tick(t0, 10.0, 1.0);
         let u = agg.push_tick(t0 + Duration::seconds(61), 11.0, 1.0);
@@ -799,7 +987,7 @@ mod tests {
 
     #[test]
     fn on_time_closes_ended_bucket() {
-        let mut agg = BarAggregator::new(stocks(), Timeframe::Hour1);
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Hour1, SessionMode::Extended);
         let t0 = utc(2026, 6, 16, 19, 50, 0); // 15:50 EDT
         agg.push_bar(&bar5(t0, 10.0, 10.0, 10.0, 10.0, 1.0));
         assert!(!agg.on_time(utc(2026, 6, 16, 19, 59, 59)).changed);
@@ -811,7 +999,7 @@ mod tests {
     #[test]
     fn daily_aggregation_spans_futures_overnight_session() {
         let s = Arc::new(SessionSchedule::cme_equity_futures());
-        let mut agg = BarAggregator::new(s, Timeframe::Day1);
+        let mut agg = BarAggregator::new(s, Timeframe::Day1, SessionMode::Extended);
         // Sunday evening and Monday morning belong to the same daily bar.
         agg.push_bar(&bar5(
             utc(2026, 6, 14, 22, 0, 0),
@@ -868,8 +1056,9 @@ mod tests {
             Timeframe::Min15,
             Timeframe::Hour1,
         ] {
-            let batch = resample(&bars, Timeframe::Sec5, tf, &sched).unwrap();
-            let mut agg = BarAggregator::new(sched.clone(), tf);
+            let batch =
+                resample(&bars, Timeframe::Sec5, tf, &sched, SessionMode::Extended).unwrap();
+            let mut agg = BarAggregator::new(sched.clone(), tf, SessionMode::Extended);
             let mut live = Vec::new();
             for b in &bars {
                 live.extend(agg.push_bar(b).closed);
@@ -900,10 +1089,24 @@ mod tests {
                 )
             })
             .collect();
-        let weeks = resample(&bars, Timeframe::Day1, Timeframe::Week1, &sched).unwrap();
+        let weeks = resample(
+            &bars,
+            Timeframe::Day1,
+            Timeframe::Week1,
+            &sched,
+            SessionMode::Extended,
+        )
+        .unwrap();
         assert_eq!(weeks.len(), 9);
         assert_eq!(weeks[0].volume, 5.0);
-        let months = resample(&bars, Timeframe::Day1, Timeframe::Month1, &sched).unwrap();
+        let months = resample(
+            &bars,
+            Timeframe::Day1,
+            Timeframe::Month1,
+            &sched,
+            SessionMode::Extended,
+        )
+        .unwrap();
         assert_eq!(months.len(), 2);
         assert_eq!(months[0].volume, 22.0); // June 2026 has 22 weekdays
         assert_eq!(months[0].open, 1.0);
@@ -917,20 +1120,44 @@ mod tests {
         let a = bar5(t0, 1.0, 1.0, 1.0, 1.0, 1.0);
         let b = bar5(t0 - Duration::seconds(5), 1.0, 1.0, 1.0, 1.0, 1.0);
         assert_eq!(
-            resample(&[a, b], Timeframe::Sec5, Timeframe::Min1, &sched),
+            resample(
+                &[a, b],
+                Timeframe::Sec5,
+                Timeframe::Min1,
+                &sched,
+                SessionMode::Extended
+            ),
             Err(AggregateError::Unsorted { index: 1 })
         );
         let bad = bar5(t0, f64::NAN, 1.0, 1.0, 1.0, 1.0);
         assert_eq!(
-            resample(&[bad], Timeframe::Sec5, Timeframe::Min1, &sched),
+            resample(
+                &[bad],
+                Timeframe::Sec5,
+                Timeframe::Min1,
+                &sched,
+                SessionMode::Extended
+            ),
             Err(AggregateError::InvalidBar { index: 0 })
         );
         assert!(matches!(
-            resample(&[a], Timeframe::Min2, Timeframe::Min3, &sched),
+            resample(
+                &[a],
+                Timeframe::Min2,
+                Timeframe::Min3,
+                &sched,
+                SessionMode::Extended
+            ),
             Err(AggregateError::IncompatibleTimeframes { .. })
         ));
         assert_eq!(
-            resample(&[], Timeframe::Sec5, Timeframe::Min1, &sched),
+            resample(
+                &[],
+                Timeframe::Sec5,
+                Timeframe::Min1,
+                &sched,
+                SessionMode::Extended
+            ),
             Ok(vec![])
         );
     }
@@ -950,13 +1177,13 @@ mod tests {
                 assert!(!s.is_trading(t));
                 assert!(!s.is_regular_hours(t));
                 for tf in Timeframe::ALL {
-                    let _ = bucket_for(&s, tf, t);
-                    let mut agg = BarAggregator::new(s.clone(), tf);
+                    let _ = bucket_for(&s, tf, SessionMode::Extended, t);
+                    let mut agg = BarAggregator::new(s.clone(), tf, SessionMode::Extended);
                     let bar = bar5(t, 1.0, 1.0, 1.0, 1.0, 1.0);
                     assert!(!agg.push_bar(&bar).changed);
                     assert!(!agg.push_tick(t, 1.0, 1.0).changed);
                     assert_eq!(
-                        resample(&[bar], Timeframe::Sec5, tf, &s),
+                        resample(&[bar], Timeframe::Sec5, tf, &s, SessionMode::Extended),
                         if tf.can_resample_from(Timeframe::Sec5) {
                             Err(AggregateError::InvalidBar { index: 0 })
                         } else {
@@ -967,6 +1194,307 @@ mod tests {
                         }
                     );
                 }
+            }
+        }
+    }
+
+    /// New York, trading around the clock every day, RTH 01:30–05:00 local: RTH spans the DST
+    /// transitions at 02:00.
+    fn ny_rth_overnight() -> SessionSchedule {
+        let mut tmpl = SessionSchedule::always_open().template().clone();
+        tmpl.regular = vec![crate::session::LocalSpan::new(
+            crate::session::DayTime::new(0, 1, 30),
+            crate::session::DayTime::new(0, 5, 0),
+        )];
+        SessionSchedule::new("ny-rth-overnight", chrono_tz::America::New_York, tmpl).unwrap()
+    }
+
+    /// US equities with IB hours for Thanksgiving week 2026: closed Thursday, Black Friday
+    /// RTH 09:30–13:00 EST (early close), extended hours until 17:00.
+    fn stocks_with_early_close() -> SessionSchedule {
+        let mut s = SessionSchedule::us_equities();
+        let th = "20261126:CLOSED;20261127:0400-20261127:1700";
+        let lh = "20261126:CLOSED;20261127:0930-20261127:1300";
+        s.apply_ib_hours(th, lh).unwrap();
+        s
+    }
+
+    fn rth(s: &SessionSchedule, tf: Timeframe, t: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+        let b = bucket_for(s, tf, SessionMode::Regular, t);
+        (b.start, b.end)
+    }
+
+    #[test]
+    fn rth_intraday_buckets_start_at_regular_open() {
+        let s = SessionSchedule::us_equities();
+        // Tuesday 2026-06-16, EDT (UTC-4): RTH 13:30-20:00 UTC.
+        let h = |hh, mm| utc(2026, 6, 16, hh, mm, 0);
+        // 1h: 09:30-10:00, 10:00-11:00, ..., 15:00-16:00.
+        assert_eq!(rth(&s, Timeframe::Hour1, h(13, 30)), (h(13, 30), h(14, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, h(13, 59)), (h(13, 30), h(14, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, h(14, 0)), (h(14, 0), h(15, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, h(19, 59)), (h(19, 0), h(20, 0)));
+        // 30m: 09:30-10:00 ... 15:30-16:00.
+        assert_eq!(rth(&s, Timeframe::Min30, h(13, 45)), (h(13, 30), h(14, 0)));
+        assert_eq!(rth(&s, Timeframe::Min30, h(19, 45)), (h(19, 30), h(20, 0)));
+        // 4h: 09:30-12:00, 12:00-16:00.
+        assert_eq!(rth(&s, Timeframe::Hour4, h(13, 30)), (h(13, 30), h(16, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour4, h(19, 0)), (h(16, 0), h(20, 0)));
+        // Minute buckets are unaffected by an on-grid open.
+        assert_eq!(rth(&s, Timeframe::Min1, h(13, 30)), (h(13, 30), h(13, 31)));
+        // Outside RTH: clipped to the pre-/post-market segment, never straddling the open/close.
+        assert_eq!(rth(&s, Timeframe::Hour1, h(13, 10)), (h(13, 0), h(13, 30)));
+        assert_eq!(rth(&s, Timeframe::Hour4, h(12, 10)), (h(12, 0), h(13, 30)));
+        assert_eq!(rth(&s, Timeframe::Hour1, h(20, 30)), (h(20, 0), h(21, 0)));
+        // Extended mode keeps the plain clock grid.
+        let ext = bucket_for(&s, Timeframe::Hour1, SessionMode::Extended, h(13, 30));
+        assert_eq!((ext.start, ext.end), (h(13, 0), h(14, 0)));
+        // The US index schedule (day start = RTH open) gets the same 09:30 first bucket.
+        let idx = SessionSchedule::us_index();
+        assert_eq!(
+            rth(&idx, Timeframe::Hour1, h(13, 30)),
+            (h(13, 30), h(14, 0))
+        );
+        // CME futures RTH 08:30-15:00 CT (13:30-20:00 UTC in summer).
+        let cme = SessionSchedule::cme_equity_futures();
+        assert_eq!(
+            rth(&cme, Timeframe::Hour1, h(13, 40)),
+            (h(13, 30), h(14, 0))
+        );
+        assert_eq!(rth(&cme, Timeframe::Hour4, h(14, 0)), (h(13, 30), h(17, 0)));
+        assert_eq!(rth(&cme, Timeframe::Hour4, h(19, 0)), (h(17, 0), h(20, 0)));
+    }
+
+    #[test]
+    fn rth_buckets_follow_dst_changes() {
+        let s = SessionSchedule::us_equities();
+        // Friday 2026-03-06 (EST) and Monday 2026-03-09 (EDT) around the March change.
+        let fri = |hh, mm| utc(2026, 3, 6, hh, mm, 0);
+        let mon = |hh, mm| utc(2026, 3, 9, hh, mm, 0);
+        assert_eq!(
+            rth(&s, Timeframe::Hour1, fri(14, 45)),
+            (fri(14, 30), fri(15, 0))
+        );
+        assert_eq!(
+            rth(&s, Timeframe::Hour1, fri(20, 30)),
+            (fri(20, 0), fri(21, 0))
+        );
+        assert_eq!(
+            rth(&s, Timeframe::Hour1, mon(13, 45)),
+            (mon(13, 30), mon(14, 0))
+        );
+        assert_eq!(
+            rth(&s, Timeframe::Hour4, mon(13, 45)),
+            (mon(13, 30), mon(16, 0))
+        );
+        // November change: Friday 2026-10-30 (EDT) and Monday 2026-11-02 (EST).
+        let fri = |hh, mm| utc(2026, 10, 30, hh, mm, 0);
+        let mon = |hh, mm| utc(2026, 11, 2, hh, mm, 0);
+        assert_eq!(
+            rth(&s, Timeframe::Min30, fri(13, 30)),
+            (fri(13, 30), fri(14, 0))
+        );
+        assert_eq!(
+            rth(&s, Timeframe::Min30, mon(14, 30)),
+            (mon(14, 30), mon(15, 0))
+        );
+        assert_eq!(
+            rth(&s, Timeframe::Hour4, mon(17, 0)),
+            (mon(17, 0), mon(21, 0))
+        );
+
+        // RTH spanning the transition itself (01:30-05:00 New York).
+        let s = ny_rth_overnight();
+        // Spring forward 2026-03-08: 01:30 EST = 06:30 UTC, 02:00 EST jumps to 03:00 EDT.
+        let d = |hh, mm| utc(2026, 3, 8, hh, mm, 0);
+        assert_eq!(rth(&s, Timeframe::Hour1, d(6, 45)), (d(6, 30), d(7, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, d(7, 15)), (d(7, 0), d(8, 0))); // 03:00 EDT
+        assert_eq!(rth(&s, Timeframe::Hour1, d(8, 59)), (d(8, 0), d(9, 0))); // close 05:00 EDT
+        assert_eq!(rth(&s, Timeframe::Hour4, d(6, 30)), (d(6, 30), d(8, 0))); // until 04:00 EDT
+                                                                              // Fall back 2026-11-01: 01:30 EDT = 05:30 UTC; 01:00-02:00 local happens twice.
+        let d = |hh, mm| utc(2026, 11, 1, hh, mm, 0);
+        assert_eq!(rth(&s, Timeframe::Hour1, d(5, 45)), (d(5, 30), d(6, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, d(6, 15)), (d(6, 0), d(7, 0))); // 01:00 EST
+        assert_eq!(rth(&s, Timeframe::Hour1, d(9, 30)), (d(9, 0), d(10, 0))); // close 05:00 EST
+                                                                              // The 00:00-04:00 local 4h bucket contains the repeated hour (5 real hours, as in
+                                                                              // extended mode); RTH clips only its start to 01:30 EDT.
+        assert_eq!(rth(&s, Timeframe::Hour4, d(5, 30)), (d(5, 30), d(9, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour4, d(6, 30)), (d(5, 30), d(9, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour4, d(9, 30)), (d(9, 0), d(10, 0))); // 04:00 EST-close
+    }
+
+    #[test]
+    fn rth_buckets_honour_ib_early_close() {
+        let s = stocks_with_early_close();
+        // Black Friday 2026-11-27, EST (UTC-5): RTH 14:30-18:00 UTC.
+        let h = |hh, mm| utc(2026, 11, 27, hh, mm, 0);
+        assert_eq!(rth(&s, Timeframe::Hour1, h(14, 30)), (h(14, 30), h(15, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour1, h(17, 59)), (h(17, 0), h(18, 0)));
+        assert_eq!(rth(&s, Timeframe::Min30, h(17, 45)), (h(17, 30), h(18, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour4, h(15, 0)), (h(14, 30), h(17, 0)));
+        assert_eq!(rth(&s, Timeframe::Hour4, h(17, 0)), (h(17, 0), h(18, 0)));
+        // After the early close the 13:00-14:00 local hour is a separate (non-RTH) bucket.
+        assert_eq!(rth(&s, Timeframe::Hour1, h(18, 30)), (h(18, 0), h(19, 0)));
+        // Without the override the template close (16:00) would apply.
+        let plain = SessionSchedule::us_equities();
+        assert_eq!(
+            rth(&plain, Timeframe::Hour4, h(17, 0)),
+            (h(17, 0), h(21, 0))
+        );
+        // The live aggregator closes the last RTH bar at the early close.
+        let mut agg = BarAggregator::new(Arc::new(s), Timeframe::Hour1, SessionMode::Regular);
+        agg.push_bar(&bar5(h(17, 50), 10.0, 10.0, 10.0, 10.0, 1.0));
+        assert_eq!(agg.forming().map(|b| b.time), Some(h(17, 0)));
+        assert!(!agg.on_time(h(17, 59)).changed);
+        let u = agg.on_time(h(18, 0));
+        assert_eq!(u.closed.len(), 1);
+        assert_eq!(u.closed[0].time, h(17, 0));
+    }
+
+    #[test]
+    fn rth_daily_and_longer_buckets_start_at_regular_open() {
+        let s = SessionSchedule::us_equities();
+        let t = utc(2026, 6, 16, 15, 0, 0); // Tuesday 11:00 EDT
+                                            // Daily: 09:30 EDT until the next trading-day start (Wednesday 04:00 EDT).
+        assert_eq!(
+            rth(&s, Timeframe::Day1, t),
+            (utc(2026, 6, 16, 13, 30, 0), utc(2026, 6, 17, 8, 0, 0))
+        );
+        // Pre-market before the open is its own (non-RTH) bucket.
+        assert_eq!(
+            rth(&s, Timeframe::Day1, utc(2026, 6, 16, 12, 0, 0)),
+            (utc(2026, 6, 16, 8, 0, 0), utc(2026, 6, 16, 13, 30, 0))
+        );
+        // Weekly: Monday 09:30; monthly: June 1 (a Monday) 09:30.
+        assert_eq!(rth(&s, Timeframe::Week1, t).0, utc(2026, 6, 15, 13, 30, 0));
+        assert_eq!(rth(&s, Timeframe::Month1, t).0, utc(2026, 6, 1, 13, 30, 0));
+        // August 2026 starts on a Saturday: the template open of August 1 is used (stable).
+        assert_eq!(
+            rth(&s, Timeframe::Month1, utc(2026, 8, 3, 15, 0, 0)).0,
+            utc(2026, 8, 1, 13, 30, 0)
+        );
+        // Thanksgiving week with Thursday closed: the RTH week still starts Monday 09:30 EST.
+        let ec = stocks_with_early_close();
+        assert_eq!(
+            rth(&ec, Timeframe::Week1, utc(2026, 11, 27, 15, 0, 0)),
+            (utc(2026, 11, 23, 14, 30, 0), utc(2026, 11, 30, 9, 0, 0))
+        );
+        // CME futures: the RTH daily bar starts 08:30 CT on the trading date, not 17:00 the
+        // evening before.
+        let cme = SessionSchedule::cme_equity_futures();
+        assert_eq!(
+            rth(&cme, Timeframe::Day1, utc(2026, 6, 15, 15, 0, 0)),
+            (utc(2026, 6, 15, 13, 30, 0), utc(2026, 6, 15, 22, 0, 0))
+        );
+        // The 24x7 schedule (RTH = whole day) is unchanged by the mode.
+        let all = SessionSchedule::always_open();
+        assert_eq!(
+            bucket_for(&all, Timeframe::Day1, SessionMode::Regular, t),
+            bucket_for(&all, Timeframe::Day1, SessionMode::Extended, t)
+        );
+        // Extended mode keeps the trading-day start.
+        let ext = bucket_for(&s, Timeframe::Day1, SessionMode::Extended, t);
+        assert_eq!(ext.start, utc(2026, 6, 16, 8, 0, 0));
+    }
+
+    /// RTH-only 5s bars of `s` in `[from, to)`.
+    fn rth_bars(s: &SessionSchedule, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<Bar> {
+        let mut out = Vec::new();
+        let mut t = from;
+        let mut i = 0u64;
+        while t < to {
+            if s.is_regular_hours(t) {
+                let p = 100.0 + ((i * 7) % 13) as f64 * 0.1;
+                out.push(bar5(t, p, p + 0.3, p - 0.2, p + 0.1, (i % 5) as f64));
+                i += 1;
+            }
+            t += Duration::seconds(5);
+        }
+        out
+    }
+
+    #[test]
+    fn rth_resample_matches_live_aggregation() {
+        for (sched, from, to) in [
+            (
+                stocks(),
+                utc(2026, 6, 15, 0, 0, 0),
+                utc(2026, 6, 18, 0, 0, 0),
+            ),
+            (
+                Arc::new(stocks_with_early_close()),
+                utc(2026, 11, 25, 0, 0, 0),
+                utc(2026, 11, 28, 0, 0, 0),
+            ),
+            (
+                Arc::new(ny_rth_overnight()),
+                utc(2026, 10, 31, 0, 0, 0),
+                utc(2026, 11, 2, 0, 0, 0),
+            ),
+        ] {
+            let bars = rth_bars(&sched, from, to);
+            for tf in [
+                Timeframe::Min1,
+                Timeframe::Min30,
+                Timeframe::Hour1,
+                Timeframe::Hour4,
+                Timeframe::Day1,
+            ] {
+                let batch =
+                    resample(&bars, Timeframe::Sec5, tf, &sched, SessionMode::Regular).unwrap();
+                let mut agg = BarAggregator::new(sched.clone(), tf, SessionMode::Regular);
+                let mut live = Vec::new();
+                for b in &bars {
+                    live.extend(agg.push_bar(b).closed);
+                }
+                live.extend(agg.forming().copied());
+                assert_eq!(batch, live, "{} {tf}", sched.name());
+                assert!(
+                    batch.iter().all(|b| sched.is_regular_hours(b.time)),
+                    "{} {tf}: every RTH bar is stamped inside RTH",
+                    sched.name()
+                );
+            }
+        }
+        // Concrete stamps for Black Friday 1h bars: 09:30, 10:00, 11:00, 12:00 EST.
+        let sched = stocks_with_early_close();
+        let bars = rth_bars(
+            &sched,
+            utc(2026, 11, 27, 0, 0, 0),
+            utc(2026, 11, 28, 0, 0, 0),
+        );
+        let hourly = resample(
+            &bars,
+            Timeframe::Sec5,
+            Timeframe::Hour1,
+            &sched,
+            SessionMode::Regular,
+        )
+        .unwrap();
+        let stamps: Vec<_> = hourly.iter().map(|b| b.time).collect();
+        assert_eq!(
+            stamps,
+            [
+                utc(2026, 11, 27, 14, 30, 0),
+                utc(2026, 11, 27, 15, 0, 0),
+                utc(2026, 11, 27, 16, 0, 0),
+                utc(2026, 11, 27, 17, 0, 0),
+            ]
+        );
+        // The first bar holds exactly the 30 minutes 09:30-10:00.
+        assert_eq!(hourly[0].volume, bars[..360].iter().map(|b| b.volume).sum());
+    }
+
+    #[test]
+    fn rth_extreme_timestamps_do_not_panic() {
+        let s = Arc::new(stocks_with_early_close());
+        for t in [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC] {
+            for tf in Timeframe::ALL {
+                let b = bucket_for(&s, tf, SessionMode::Regular, t);
+                assert_eq!(b.start, t);
+                let mut agg = BarAggregator::new(s.clone(), tf, SessionMode::Regular);
+                assert!(!agg.push_tick(t, 1.0, 1.0).changed);
+                assert!(!agg.push_bar(&bar5(t, 1.0, 1.0, 1.0, 1.0, 1.0)).changed);
             }
         }
     }

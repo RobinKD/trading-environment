@@ -140,7 +140,8 @@ pub struct HistoryRequest {
     pub contract: ContractRef,
     pub timeframe: Timeframe,
     pub range: HistoryRange,
-    /// Only regular trading hours (IB `useRTH`).
+    /// Only regular trading hours (IB `useRTH`); bars are then bucketed with
+    /// [`SessionMode::Regular`](crate::SessionMode::Regular) (first intraday bar at the RTH open).
     pub regular_hours_only: bool,
 }
 
@@ -206,6 +207,9 @@ pub enum Command {
         req_id: RequestId,
         contract: ContractRef,
         timeframe: Timeframe,
+        /// Regular trading hours only: data outside RTH is dropped and bars are bucketed with
+        /// [`SessionMode::Regular`](crate::SessionMode::Regular), like history with
+        /// [`HistoryRequest::regular_hours_only`].
         regular_hours_only: bool,
     },
     UnsubscribeBars {
