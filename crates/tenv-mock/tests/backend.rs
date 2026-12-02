@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use jiff::civil::Time;
+use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use tenv_core::{
@@ -482,6 +482,16 @@ async fn history_daily_weekly_monthly_and_rth() {
     .await
     .unwrap();
     assert!((24..=25).contains(&monthly.len()), "{}", monthly.len());
+    // Weekly and monthly bars are stamped at their first actual session (a trading day's
+    // start), never on a weekend: e.g. February 2026 starts on Monday the 2nd.
+    for b in weekly.iter().chain(&monthly) {
+        let d = sched.trading_date(b.time);
+        assert!(sched.has_session(d), "{}", b.time);
+        assert_eq!(b.time, sched.day_start_utc(d));
+    }
+    assert!(monthly
+        .iter()
+        .any(|b| b.time == sched.day_start_utc(Date::constant(2026, 2, 2))));
     // Weekly bars aggregate daily bars.
     let last_week = weekly.last().unwrap();
     let week_days: Vec<&Bar> = daily.iter().filter(|b| b.time >= last_week.time).collect();

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// `time` is the UTC timestamp of the bar *open*. For aggregated bars it is the start of the
 /// bucket (see [`crate::aggregate::bucket_for`]); for daily and longer bars it is the start of the
-/// first trading day of the period as defined by the instrument's
+/// period's first actual trading day (a week opening with a holiday starts on the next session)
+/// as defined by the instrument's
 /// [`SessionSchedule`](crate::SessionSchedule), or its regular-hours open for RTH-only series
 /// ([`SessionMode::Regular`](crate::SessionMode::Regular)).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
