@@ -1,0 +1,784 @@
+//! End-to-end tests of the mock backend through the public protocol, on Tokio's paused clock.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use tenv_core::{
+    BackendError, BackendHandle, Bar, Command, ConnectionState, ContractRef, Event,
+    HistoryDuration, HistoryRange, HistoryRequest, LineUsage, MarketDataBackend, MarketDataType,
+    RequestId, Timeframe,
+};
+use tenv_mock::{MockBackend, MockConfig};
+
+/// Tuesday 2026-06-16 10:00 EDT (US equities in regular hours, futures trading).
+fn tuesday_10am() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 6, 16, 14, 0, 0).unwrap()
+}
+
+/// Saturday 2026-06-20 12:00 EDT.
+fn saturday() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 6, 20, 16, 0, 0).unwrap()
+}
+
+fn config(start: DateTime<Utc>) -> MockConfig {
+    MockConfig {
+        start_time: Some(start),
+        response_latency: StdDuration::ZERO,
+        ..MockConfig::default()
+    }
+}
+
+fn start(cfg: MockConfig) -> (BackendHandle, tokio::task::JoinHandle<()>) {
+    let (h, ctx) = BackendHandle::in_process(1 << 16, Arc::new(|| {}));
+    let backend = MockBackend::new(cfg).unwrap();
+    let task = tokio::spawn(backend.run(ctx));
+    (h, task)
+}
+
+async fn expect(h: &mut BackendHandle, mut f: impl FnMut(&Event) -> bool) -> Event {
+    tokio::time::timeout(StdDuration::from_secs(900), async {
+        loop {
+            let ev = h.recv().await.expect("backend stopped");
+            if f(&ev) {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for event")
+}
+
+/// Asserts no event matching `f` arrives within `secs` simulated seconds.
+async fn expect_none(h: &mut BackendHandle, secs: u64, mut f: impl FnMut(&Event) -> bool) {
+    let res = tokio::time::timeout(StdDuration::from_secs(secs), async {
+        loop {
+            match h.recv().await {
+                Some(ev) if f(&ev) => return ev,
+                Some(_) => {}
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(res.is_err(), "unexpected event: {res:?}");
+}
+
+async fn connect(h: &mut BackendHandle) {
+    h.send(Command::Connect(Default::default())).unwrap();
+    expect(h, |e| {
+        matches!(e, Event::Connection(ConnectionState::Connected { .. }))
+    })
+    .await;
+    // The connect sequence ends with the current line usage.
+    expect(h, |e| matches!(e, Event::LineUsage(_))).await;
+}
+
+fn aapl() -> ContractRef {
+    ContractRef::stock("AAPL", "NASDAQ")
+}
+
+async fn history(h: &mut BackendHandle, request: HistoryRequest) -> Result<Vec<Bar>, BackendError> {
+    let req_id = h.next_request_id();
+    h.send(Command::RequestHistory { req_id, request }).unwrap();
+    match expect(h, |e| e.req_id() == Some(req_id)).await {
+        Event::HistoricalBars { bars, .. } => Ok(bars),
+        Event::Error { error, .. } => Err(error),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn hist(contract: ContractRef, tf: Timeframe, range: HistoryRange) -> HistoryRequest {
+    HistoryRequest {
+        contract,
+        timeframe: tf,
+        range,
+        regular_hours_only: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn requires_connection_and_searches() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: aapl(),
+    })
+    .unwrap();
+    let ev = expect(&mut h, |e| e.req_id() == Some(id)).await;
+    assert_eq!(
+        ev,
+        Event::Error {
+            req_id: Some(id),
+            error: BackendError::NotConnected
+        }
+    );
+    h.send(Command::Connect(Default::default())).unwrap();
+    assert_eq!(
+        h.recv().await,
+        Some(Event::Connection(ConnectionState::Connecting))
+    );
+    assert!(matches!(
+        h.recv().await,
+        Some(Event::Connection(ConnectionState::Connected {
+            server_version: 0,
+            backend: tenv_core::BackendKind::Mock
+        }))
+    ));
+    assert_eq!(
+        h.recv().await,
+        Some(Event::LineUsage(LineUsage {
+            used: 0,
+            limit: 100
+        }))
+    );
+    let id = h.next_request_id();
+    h.send(Command::SearchContracts {
+        req_id: id,
+        pattern: "aap".into(),
+    })
+    .unwrap();
+    match expect(&mut h, |e| e.req_id() == Some(id)).await {
+        Event::ContractSearchResults { results, .. } => {
+            assert_eq!(results[0].contract.symbol, "AAPL");
+            assert!(results[0].contract.con_id.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quotes_share_lines_and_report_usage() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let a = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: a,
+        contract: aapl(),
+    })
+    .unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::LineUsage(_))).await,
+        Event::LineUsage(LineUsage {
+            used: 1,
+            limit: 100
+        })
+    );
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::MarketDataType { .. })).await,
+        Event::MarketDataType {
+            req_id: a,
+            market_data_type: MarketDataType::RealTime
+        }
+    );
+    let first = match expect(&mut h, |e| matches!(e, Event::Quote { .. })).await {
+        Event::Quote { quote, .. } => quote,
+        _ => unreachable!(),
+    };
+    assert!(first.last.is_some() && first.prev_close.is_some() && first.volume.unwrap() > 0.0);
+    assert!(first.bid.unwrap() < first.ask.unwrap());
+    // Live quotes keep coming with advancing timestamps and growing volume.
+    let mut last_time = first.last_time.unwrap();
+    let mut last_vol = first.volume.unwrap();
+    for _ in 0..10 {
+        if let Event::Quote { quote, req_id } =
+            expect(&mut h, |e| matches!(e, Event::Quote { .. })).await
+        {
+            assert_eq!(req_id, a);
+            assert!(quote.last_time.unwrap() >= last_time);
+            assert!(quote.volume.unwrap() >= last_vol);
+            last_time = quote.last_time.unwrap();
+            last_vol = quote.volume.unwrap();
+        }
+    }
+    // Second subscriber on the same contract (different ref form) shares the line.
+    let b = h.next_request_id();
+    let mut by_id = aapl();
+    by_id.symbol = "aapl".into();
+    h.send(Command::SubscribeQuotes {
+        req_id: b,
+        contract: by_id,
+    })
+    .unwrap();
+    expect(&mut h, |e| {
+        e.req_id() == Some(b) && matches!(e, Event::MarketDataType { .. })
+    })
+    .await;
+    // Both receive quotes.
+    expect(
+        &mut h,
+        |e| matches!(e, Event::Quote { req_id, .. } if *req_id == b),
+    )
+    .await;
+    expect(
+        &mut h,
+        |e| matches!(e, Event::Quote { req_id, .. } if *req_id == a),
+    )
+    .await;
+    h.send(Command::UnsubscribeQuotes { req_id: a }).unwrap();
+    h.send(Command::UnsubscribeQuotes { req_id: b }).unwrap();
+    // Only the last unsubscribe closes the line.
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::LineUsage(_))).await,
+        Event::LineUsage(LineUsage {
+            used: 0,
+            limit: 100
+        })
+    );
+    h.send(Command::UnsubscribeQuotes { req_id: b }).unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::Error { .. })).await,
+        Event::Error {
+            req_id: Some(b),
+            error: BackendError::UnknownRequest
+        }
+    );
+    // Duplicate request ids are refused.
+    let c = h.next_request_id();
+    for _ in 0..2 {
+        h.send(Command::SubscribeQuotes {
+            req_id: c,
+            contract: aapl(),
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::Error { .. })).await,
+        Event::Error {
+            req_id: Some(c),
+            error: BackendError::DuplicateRequestId
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn line_limit_is_enforced() {
+    let (mut h, _task) = start(MockConfig {
+        line_limit: 2,
+        ..config(tuesday_10am())
+    });
+    connect(&mut h).await;
+    let mut ids = Vec::new();
+    for sym in ["AAPL", "MSFT", "NVDA"] {
+        let id = h.next_request_id();
+        ids.push(id);
+        h.send(Command::SubscribeQuotes {
+            req_id: id,
+            contract: ContractRef::stock(sym, "NASDAQ"),
+        })
+        .unwrap();
+    }
+    let ev = expect(&mut h, |e| matches!(e, Event::Error { .. })).await;
+    assert_eq!(
+        ev,
+        Event::Error {
+            req_id: Some(ids[2]),
+            error: BackendError::LineLimit { limit: 2 }
+        }
+    );
+    // Unknown contracts are reported.
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: ContractRef::stock("NOPE", "NASDAQ"),
+    })
+    .unwrap();
+    assert!(matches!(
+        expect(&mut h, |e| e.req_id() == Some(id)).await,
+        Event::Error {
+            error: BackendError::UnknownContract(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_entitled_symbols_fall_back_to_delayed() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: ContractRef::index("NDX", "NASDAQ"),
+    })
+    .unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::MarketDataType { .. })).await,
+        Event::MarketDataType {
+            req_id: id,
+            market_data_type: MarketDataType::Delayed
+        }
+    );
+    // Delayed quotes lag by 15 minutes; indices have no volume or book.
+    let q = match expect(&mut h, |e| matches!(e, Event::Quote { .. })).await {
+        Event::Quote { quote, .. } => quote,
+        _ => unreachable!(),
+    };
+    let lag = tuesday_10am() - q.last_time.unwrap();
+    assert!(
+        lag >= Duration::minutes(15) && lag < Duration::minutes(17),
+        "{lag}"
+    );
+    assert_eq!(q.volume, None);
+    assert_eq!(q.bid, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn frozen_preference_on_closed_market_and_session_respect() {
+    let (mut h, _task) = start(config(saturday()));
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: aapl(),
+    })
+    .unwrap();
+    let q = match expect(&mut h, |e| matches!(e, Event::Quote { .. })).await {
+        Event::Quote { quote, .. } => quote,
+        _ => unreachable!(),
+    };
+    // Last trade is Friday 20:00 EDT (end of post-market).
+    assert_eq!(
+        q.last_time,
+        Some(Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap())
+    );
+    // No live quotes on a Saturday.
+    expect_none(&mut h, 120, |e| matches!(e, Event::Quote { .. })).await;
+    h.send(Command::SetMarketDataType(MarketDataType::Frozen))
+        .unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::MarketDataType { .. })).await,
+        Event::MarketDataType {
+            req_id: id,
+            market_data_type: MarketDataType::Frozen
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_open_streams_on_weekends() {
+    let (mut h, _task) = start(MockConfig {
+        always_open: true,
+        ..config(saturday())
+    });
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: aapl(),
+    })
+    .unwrap();
+    expect(&mut h, |e| matches!(e, Event::Quote { .. })).await; // snapshot
+    let q = match expect(&mut h, |e| matches!(e, Event::Quote { .. })).await {
+        Event::Quote { quote, .. } => quote,
+        _ => unreachable!(),
+    };
+    assert!(q.last_time.unwrap() >= saturday());
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_is_deterministic_and_supports_scroll_back() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let initial = hist(
+        aapl(),
+        Timeframe::Min5,
+        HistoryRange::EndDuration {
+            end: None,
+            duration: HistoryDuration::Days(3),
+        },
+    );
+    let a = history(&mut h, initial.clone()).await.unwrap();
+    let b = history(&mut h, initial.clone()).await.unwrap();
+    assert_eq!(a, b);
+    assert!(!a.is_empty());
+    assert!(a.windows(2).all(|w| w[0].time < w[1].time));
+    assert!(a.iter().all(|b| b.is_valid() && b.time < tuesday_10am()));
+    // Scroll back: 100 bars before the oldest loaded bar.
+    let oldest = a[0].time;
+    let older = history(
+        &mut h,
+        hist(
+            aapl(),
+            Timeframe::Min5,
+            HistoryRange::Before {
+                before: oldest,
+                count: 100,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(older.len(), 100);
+    assert!(older.iter().all(|b| b.time < oldest));
+    // The two pages join seamlessly: they equal one bigger request.
+    let big = history(
+        &mut h,
+        hist(
+            aapl(),
+            Timeframe::Min5,
+            HistoryRange::EndDuration {
+                end: None,
+                duration: HistoryDuration::Days(10),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let joined: Vec<Bar> = older.iter().chain(a.iter()).copied().collect();
+    let pos = big.iter().position(|b| b.time == joined[0].time).unwrap();
+    assert_eq!(&big[pos..], &joined[..]);
+    // A second backend with the same seed returns the same data.
+    let (mut h2, _t2) = start(config(tuesday_10am()));
+    connect(&mut h2).await;
+    assert_eq!(history(&mut h2, initial).await.unwrap(), a);
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_daily_weekly_monthly_and_rth() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let range = |d| HistoryRange::EndDuration {
+        end: None,
+        duration: d,
+    };
+    let daily = history(
+        &mut h,
+        hist(aapl(), Timeframe::Day1, range(HistoryDuration::Months(3))),
+    )
+    .await
+    .unwrap();
+    assert!((60..=67).contains(&daily.len()), "{}", daily.len());
+    let sched = tenv_core::SessionSchedule::us_equities();
+    for b in &daily {
+        assert_eq!(b.time, sched.day_start_utc(sched.trading_date(b.time)));
+    }
+    // The last daily bar is today's partial bar.
+    assert_eq!(
+        daily.last().unwrap().time,
+        sched.day_start_utc(tuesday_10am().date_naive())
+    );
+    let weekly = history(
+        &mut h,
+        hist(aapl(), Timeframe::Week1, range(HistoryDuration::Years(1))),
+    )
+    .await
+    .unwrap();
+    assert!((52..=54).contains(&weekly.len()), "{}", weekly.len());
+    let monthly = history(
+        &mut h,
+        hist(aapl(), Timeframe::Month1, range(HistoryDuration::Years(2))),
+    )
+    .await
+    .unwrap();
+    assert!((24..=25).contains(&monthly.len()), "{}", monthly.len());
+    // Weekly bars aggregate daily bars.
+    let last_week = weekly.last().unwrap();
+    let week_days: Vec<&Bar> = daily.iter().filter(|b| b.time >= last_week.time).collect();
+    assert_eq!(
+        last_week.volume,
+        week_days.iter().map(|b| b.volume).sum::<f64>()
+    );
+    // RTH-only intraday bars stay inside regular hours.
+    let mut req = hist(aapl(), Timeframe::Min15, range(HistoryDuration::Days(5)));
+    req.regular_hours_only = true;
+    let rth = history(&mut h, req).await.unwrap();
+    assert!(rth.iter().all(|b| sched.is_regular_hours(b.time)
+        || sched.is_regular_hours(b.time + Duration::minutes(14))));
+    // Futures CONTFUT history works too.
+    let es = history(
+        &mut h,
+        hist(
+            ContractRef::continuous_future("ES", "CME"),
+            Timeframe::Hour1,
+            range(HistoryDuration::Days(2)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(es.len() > 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_errors() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let err = history(
+        &mut h,
+        hist(
+            ContractRef::stock("NOPE", "NASDAQ"),
+            Timeframe::Min1,
+            HistoryRange::EndDuration {
+                end: None,
+                duration: HistoryDuration::Days(1),
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, BackendError::UnknownContract(_)));
+    for range in [
+        HistoryRange::EndDuration {
+            end: None,
+            duration: HistoryDuration::Days(0),
+        },
+        HistoryRange::EndDuration {
+            end: None,
+            duration: HistoryDuration::Days(30),
+        },
+        HistoryRange::Before {
+            before: tuesday_10am(),
+            count: 0,
+        },
+    ] {
+        let err = history(&mut h, hist(aapl(), Timeframe::Sec5, range))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::InvalidRequest(_)), "{err:?}");
+    }
+    // Before the first mock date: empty, not an error.
+    let old = history(
+        &mut h,
+        hist(
+            aapl(),
+            Timeframe::Day1,
+            HistoryRange::Before {
+                before: Utc.with_ymd_and_hms(1999, 1, 1, 0, 0, 0).unwrap(),
+                count: 10,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(old.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_bars_match_history() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeBars {
+        req_id: id,
+        contract: aapl(),
+        timeframe: Timeframe::Min1,
+        regular_hours_only: false,
+    })
+    .unwrap();
+    let mut closed: Vec<Bar> = Vec::new();
+    let mut forming_updates = 0;
+    while closed.len() < 3 {
+        if let Event::Bars { update, .. } =
+            expect(&mut h, |e| matches!(e, Event::Bars { .. })).await
+        {
+            if update.closed.is_empty() {
+                forming_updates += 1;
+            }
+            closed.extend(update.closed);
+        }
+    }
+    assert!(
+        forming_updates > 100,
+        "ticks update the forming bar between 5s bars"
+    );
+    let hist_bars = history(
+        &mut h,
+        hist(
+            aapl(),
+            Timeframe::Min1,
+            HistoryRange::EndDuration {
+                end: None,
+                duration: HistoryDuration::Seconds(3600),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    for c in &closed {
+        let hb = hist_bars
+            .iter()
+            .find(|b| b.time == c.time)
+            .expect("bar in history");
+        assert_eq!(c, hb, "live bar equals historical bar");
+    }
+    assert_eq!(closed[0].time, tuesday_10am());
+}
+
+#[tokio::test(start_paused = true)]
+async fn bar_subscription_is_seeded_with_forming_bar() {
+    let (mut h, _task) = start(config(tuesday_10am() + Duration::minutes(37)));
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeBars {
+        req_id: id,
+        contract: aapl(),
+        timeframe: Timeframe::Day1,
+        regular_hours_only: false,
+    })
+    .unwrap();
+    let first = match expect(&mut h, |e| matches!(e, Event::Bars { .. })).await {
+        Event::Bars { update, .. } => update,
+        _ => unreachable!(),
+    };
+    let forming = first.forming.expect("forming daily bar");
+    // Compare with the partial daily bar from history at the same moment.
+    let daily = history(
+        &mut h,
+        hist(
+            aapl(),
+            Timeframe::Day1,
+            HistoryRange::EndDuration {
+                end: Some(tuesday_10am() + Duration::minutes(37)),
+                duration: HistoryDuration::Days(1),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let today = daily.last().unwrap();
+    assert_eq!(forming.time, today.time);
+    assert_eq!(forming.open, today.open);
+    assert!(forming.volume > 0.0);
+    // Unsubscribing with the wrong kind is refused.
+    h.send(Command::UnsubscribeQuotes { req_id: id }).unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::Error { .. })).await,
+        Event::Error {
+            req_id: Some(id),
+            error: BackendError::UnknownRequest
+        }
+    );
+    h.send(Command::UnsubscribeBars { req_id: id }).unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::LineUsage(_))).await,
+        Event::LineUsage(LineUsage {
+            used: 0,
+            limit: 100
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_history_and_latency() {
+    let (mut h, _task) = start(MockConfig {
+        response_latency: StdDuration::from_secs(2),
+        ..config(tuesday_10am())
+    });
+    connect(&mut h).await;
+    let req = hist(
+        aapl(),
+        Timeframe::Min1,
+        HistoryRange::EndDuration {
+            end: None,
+            duration: HistoryDuration::Days(1),
+        },
+    );
+    let id = h.next_request_id();
+    h.send(Command::RequestHistory {
+        req_id: id,
+        request: req.clone(),
+    })
+    .unwrap();
+    h.send(Command::CancelHistory { req_id: id }).unwrap();
+    expect_none(&mut h, 10, |e| e.req_id() == Some(id)).await;
+    // Without cancel, the response arrives after the latency.
+    let t0 = tokio::time::Instant::now();
+    let id2 = h.next_request_id();
+    h.send(Command::RequestHistory {
+        req_id: id2,
+        request: req,
+    })
+    .unwrap();
+    expect(
+        &mut h,
+        |e| matches!(e, Event::HistoricalBars { req_id, .. } if *req_id == id2),
+    )
+    .await;
+    assert!(t0.elapsed() >= StdDuration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_clears_state_and_shutdown_stops() {
+    let (mut h, task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let id = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: id,
+        contract: aapl(),
+    })
+    .unwrap();
+    expect(&mut h, |e| matches!(e, Event::Quote { .. })).await;
+    h.send(Command::Disconnect).unwrap();
+    expect(&mut h, |e| {
+        matches!(e, Event::Connection(ConnectionState::Disconnected))
+    })
+    .await;
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::LineUsage(_))).await,
+        Event::LineUsage(LineUsage {
+            used: 0,
+            limit: 100
+        })
+    );
+    let id2 = RequestId(999);
+    h.send(Command::UnsubscribeQuotes { req_id: id2 }).unwrap();
+    assert_eq!(
+        expect(&mut h, |e| matches!(e, Event::Error { .. })).await,
+        Event::Error {
+            req_id: Some(id2),
+            error: BackendError::NotConnected
+        }
+    );
+    h.send(Command::Shutdown).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(5), task)
+        .await
+        .expect("backend stops")
+        .unwrap();
+}
+
+#[test]
+fn config_validation() {
+    assert!(MockBackend::new(MockConfig {
+        speed: 0.0,
+        ..MockConfig::default()
+    })
+    .is_err());
+    assert!(MockBackend::new(MockConfig {
+        speed: f64::NAN,
+        ..MockConfig::default()
+    })
+    .is_err());
+    assert!(MockBackend::new(MockConfig {
+        max_history_bars: 0,
+        ..MockConfig::default()
+    })
+    .is_err());
+    assert!(MockBackend::new(MockConfig::default()).is_ok());
+}
+
+#[test]
+fn runs_on_spawned_backend_thread() {
+    let mut h = tenv_core::spawn_backend(
+        MockBackend::new(MockConfig {
+            response_latency: StdDuration::ZERO,
+            ..MockConfig::default()
+        })
+        .unwrap(),
+        Arc::new(|| {}),
+        1024,
+    )
+    .unwrap();
+    h.send(Command::Connect(Default::default())).unwrap();
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+    loop {
+        if let Some(Event::Connection(ConnectionState::Connected { .. })) = h.try_recv() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(StdDuration::from_millis(2));
+    }
+    h.shutdown(StdDuration::from_secs(5)).unwrap();
+}
