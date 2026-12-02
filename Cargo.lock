@@ -291,6 +291,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenv-indicators"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "tenv-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tenv-mock"
 version = "0.1.0"
 dependencies = [

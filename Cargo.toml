@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/tenv-core",
     "crates/tenv-mock",
+    "crates/tenv-indicators",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ publish = false
 # Internal crates
 tenv-core = { path = "crates/tenv-core" }
 tenv-mock = { path = "crates/tenv-mock" }
+tenv-indicators = { path = "crates/tenv-indicators" }
 
 # External crates (latest stable versions verified on crates.io on 2026-12-02;
 # Cargo.lock is committed so builds are reproducible).
