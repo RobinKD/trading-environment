@@ -780,7 +780,10 @@ impl Engine {
                 let mut span = Duration::seconds(guess.max(60));
                 loop {
                     let span_capped = span.min(span_limit);
-                    let start = (end - span_capped).max(floor);
+                    // `before` comes from the UI and may be near the minimum representable time.
+                    let start = end
+                        .checked_sub_signed(span_capped)
+                        .map_or(floor, |s| s.max(floor));
                     let mut bars = self.generate(idx, &inst, tf, start, end, rth)?;
                     if bars.len() >= count || start <= floor || span >= span_limit {
                         if bars.len() > count {

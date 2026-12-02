@@ -557,6 +557,28 @@ async fn history_errors() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn history_with_extreme_times_does_not_kill_backend() {
+    let (mut h, task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    for tf in Timeframe::ALL {
+        for range in [
+            HistoryRange::Before {
+                before: DateTime::<Utc>::MIN_UTC,
+                count: u32::MAX,
+            },
+            HistoryRange::EndDuration {
+                end: Some(DateTime::<Utc>::MIN_UTC),
+                duration: HistoryDuration::Years(u32::MAX),
+            },
+        ] {
+            let bars = history(&mut h, hist(aapl(), tf, range)).await.unwrap();
+            assert!(bars.is_empty(), "{tf} {range:?}");
+        }
+    }
+    assert!(!task.is_finished(), "backend task died");
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_bars_match_history() {
     let (mut h, _task) = start(config(tuesday_10am()));
     connect(&mut h).await;
