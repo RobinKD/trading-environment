@@ -30,6 +30,8 @@ use crate::contract::{ContractRef, SecType};
 pub const MAX_IB_HOURS_LEN: usize = 32 * 1024;
 /// Maximum number of `;`-separated entries in an IB trading-hours string.
 pub const MAX_IB_HOURS_ENTRIES: usize = 1024;
+/// Maximum length in days of one interval in an IB trading-hours string.
+pub const MAX_IB_SPAN_DAYS: i64 = 7;
 
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -666,7 +668,13 @@ fn parse_ib_hours(text: &str) -> Result<Vec<IbEntry>, SessionError> {
         }
         let (a, b) = entry.split_once('-').ok_or_else(bad)?;
         let parse = |s: &str| NaiveDateTime::parse_from_str(s, "%Y%m%d:%H%M").map_err(|_| bad());
-        out.push(IbEntry::Span(parse(a)?, parse(b)?));
+        let (start, end) = (parse(a)?, parse(b)?);
+        // A session is at most a day or two long; a longer span would become one trading day
+        // covering months or centuries, and consumers iterating its minutes would hang.
+        if end - start > Duration::days(MAX_IB_SPAN_DAYS) {
+            return Err(bad());
+        }
+        out.push(IbEntry::Span(start, end));
     }
     Ok(out)
 }
@@ -867,6 +875,23 @@ mod tests {
             s.apply_ib_hours(&huge, ""),
             Err(SessionError::IbHoursTooLarge)
         );
+    }
+
+    #[test]
+    fn ib_hours_rejects_overlong_spans() {
+        let mut s = SessionSchedule::us_equities();
+        // One "session" spanning three centuries would become a single trading day.
+        assert!(matches!(
+            s.apply_ib_hours("19000101:0000-21991231:2359", ""),
+            Err(SessionError::InvalidIbHours(_))
+        ));
+        assert!(matches!(
+            s.apply_ib_hours("", "20261124:0930-20270101:1600"),
+            Err(SessionError::InvalidIbHours(_))
+        ));
+        assert!(s.overrides().is_empty());
+        // Overnight sessions (FX, futures) are still accepted.
+        assert_eq!(s.apply_ib_hours("20261123:1715-20261124:1700", ""), Ok(1));
     }
 
     #[test]
