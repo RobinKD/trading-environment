@@ -1,0 +1,281 @@
+//! The eframe application: dock layout of chart panels, menu bar and status bar.
+
+use egui::{Color32, RichText, Ui, WidgetText};
+use egui_dock::tab_viewer::OnCloseResponse;
+use egui_dock::{DockArea, DockState, NodeIndex, NodePath, Style, TabViewer};
+use tenv_core::{
+    BackendHandle, BackendKind, Command, ConnectionConfig, ConnectionState, Event, Timeframe,
+};
+
+use crate::args::ChartSpec;
+use crate::panel::PanelId;
+use crate::sink::CommandSink;
+use crate::state::{AppState, MAX_EVENTS_PER_FRAME};
+
+/// The application.
+pub struct TradingApp {
+    backend: BackendHandle,
+    state: AppState,
+    dock: DockState<PanelId>,
+    /// Reused buffer for draining events.
+    events: Vec<Event>,
+}
+
+impl TradingApp {
+    /// Builds the app, connects the backend and opens the start-up charts.
+    pub fn new(backend: BackendHandle, charts: &[ChartSpec], always_open: bool) -> Self {
+        let mut state = AppState::new(always_open);
+        let specs = if charts.is_empty() {
+            ChartSpec::defaults()
+        } else {
+            charts.to_vec()
+        };
+        let ids: Vec<PanelId> = specs
+            .iter()
+            .map(|s| {
+                let id = state.add_panel_with_symbol(&s.symbol, s.timeframe, &backend);
+                if let Some(p) = state.panel_mut(id) {
+                    p.set_chart_type(s.chart_type);
+                }
+                id
+            })
+            .collect();
+        CommandSink::send(&backend, Command::Connect(ConnectionConfig::default()));
+        Self {
+            dock: initial_layout(&ids),
+            backend,
+            state,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Applies pending backend events (bounded per frame). Returns `true` if more are waiting.
+    pub fn drain_events(&mut self) -> bool {
+        self.events.extend(self.backend.drain(MAX_EVENTS_PER_FRAME));
+        let more = self.events.len() == MAX_EVENTS_PER_FRAME;
+        for ev in self.events.drain(..) {
+            self.state.apply(ev, &self.backend);
+        }
+        more
+    }
+
+    /// Opens a new chart: a copy of the focused chart's symbol and timeframe, or SPY daily.
+    fn new_chart(&mut self) {
+        let focused = self
+            .dock
+            .find_active_focused()
+            .map(|(_, id)| *id)
+            .and_then(|id| self.state.panel(id))
+            .and_then(|p| {
+                p.contract()
+                    .map(|c| (c.clone(), p.description().to_owned(), p.timeframe()))
+            });
+        let id = match focused {
+            Some((contract, description, tf)) => {
+                let id = self.state.add_panel(tf);
+                if let Some(p) = self.state.panel_mut(id) {
+                    p.load(contract, &description, &self.backend);
+                }
+                id
+            }
+            None => self
+                .state
+                .add_panel_with_symbol("SPY", Timeframe::Day1, &self.backend),
+        };
+        self.dock.push_to_focused_leaf(id);
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Trading Environment").strong());
+            ui.separator();
+            if ui.button("+ New chart").clicked() {
+                self.new_chart();
+            }
+        });
+    }
+
+    fn status_bar(&self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let (text, color) = connection_label(self.state.connection());
+            status_dot(ui, color);
+            ui.label(text);
+            ui.separator();
+            match self.state.lines() {
+                Some(l) => {
+                    let color = if l.used * 10 >= l.limit * 9 {
+                        Color32::from_rgb(255, 152, 0)
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.label(RichText::new(format!("Lines {}/{}", l.used, l.limit)).color(color))
+                        .on_hover_text("Market-data lines in use / limit");
+                }
+                None => {
+                    ui.label("Lines -");
+                }
+            }
+            let dropped = self.backend.dropped_events();
+            if dropped > 0 {
+                ui.separator();
+                ui.label(RichText::new(format!("{dropped} updates coalesced")).weak())
+                    .on_hover_text("Quote/forming-bar updates skipped because newer ones followed");
+            }
+            if let Some(e) = self.state.last_error() {
+                ui.separator();
+                ui.label(RichText::new(e).color(Color32::from_rgb(239, 83, 80)));
+            }
+        });
+    }
+}
+
+/// A small filled circle (the default fonts have no bullet glyph).
+fn status_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn connection_label(state: &ConnectionState) -> (String, Color32) {
+    const GREEN: Color32 = Color32::from_rgb(38, 166, 154);
+    const AMBER: Color32 = Color32::from_rgb(255, 152, 0);
+    const RED: Color32 = Color32::from_rgb(239, 83, 80);
+    match state {
+        ConnectionState::Disconnected => ("Disconnected".into(), RED),
+        ConnectionState::Connecting => ("Connecting…".into(), AMBER),
+        ConnectionState::Connected {
+            backend: BackendKind::Mock,
+            ..
+        } => ("Connected (mock data)".into(), GREEN),
+        ConnectionState::Connected {
+            backend: BackendKind::Tws,
+            server_version,
+        } => (format!("Connected to TWS (server {server_version})"), GREEN),
+        ConnectionState::Reconnecting { attempt } => {
+            (format!("Reconnecting (attempt {attempt})…"), AMBER)
+        }
+    }
+}
+
+/// First chart on the left, the others stacked on the right.
+fn initial_layout(ids: &[PanelId]) -> DockState<PanelId> {
+    let Some((first, rest)) = ids.split_first() else {
+        return DockState::new(Vec::new());
+    };
+    let mut dock = DockState::new(vec![*first]);
+    let surface = dock.main_surface_mut();
+    let mut parent = NodeIndex::root();
+    for (k, id) in rest.iter().enumerate() {
+        let [_, new] = if k == 0 {
+            surface.split_right(parent, 0.55, vec![*id])
+        } else {
+            // Equal heights: the k-th split leaves 1/(n-k) of the column to the new node.
+            let remaining = (rest.len() - k + 1) as f32;
+            surface.split_below(parent, 1.0 / remaining, vec![*id])
+        };
+        parent = new;
+    }
+    dock
+}
+
+struct Viewer<'a> {
+    state: &'a mut AppState,
+    sink: &'a dyn CommandSink,
+    add_requested: bool,
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = PanelId;
+
+    fn id(&mut self, tab: &mut PanelId) -> egui::Id {
+        egui::Id::unique(("chart-panel", *tab))
+    }
+
+    fn title(&mut self, tab: &mut PanelId) -> WidgetText {
+        self.state
+            .panel(*tab)
+            .map_or_else(|| "Chart".to_owned(), |p| p.title())
+            .into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut PanelId) {
+        if let Some(p) = self.state.panel_mut(*tab) {
+            p.ui(ui, self.sink);
+        }
+    }
+
+    fn on_close(&mut self, tab: &mut PanelId) -> OnCloseResponse {
+        self.state.remove_panel(*tab, self.sink);
+        OnCloseResponse::Close
+    }
+
+    fn on_add(&mut self, _path: NodePath) {
+        self.add_requested = true;
+    }
+
+    fn scroll_bars(&self, _tab: &PanelId) -> [bool; 2] {
+        [false, false]
+    }
+}
+
+impl eframe::App for TradingApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.drain_events() {
+            ui.ctx().request_repaint();
+        }
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        let mut add = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let mut viewer = Viewer {
+                    state: &mut self.state,
+                    sink: &self.backend,
+                    add_requested: false,
+                };
+                DockArea::new(&mut self.dock)
+                    .style(Style::from_egui(ui.style().as_ref()))
+                    .show_add_buttons(true)
+                    .show_leaf_collapse_buttons(false)
+                    .show_inside(ui, &mut viewer);
+                add = viewer.add_requested;
+            });
+        if add {
+            self.new_chart();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_has_one_leaf_per_chart() {
+        for n in 0..5u64 {
+            let ids: Vec<PanelId> = (1..=n).collect();
+            let dock = initial_layout(&ids);
+            let mut tabs: Vec<PanelId> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
+            tabs.sort_unstable();
+            assert_eq!(tabs, ids);
+        }
+    }
+
+    #[test]
+    fn connection_labels() {
+        assert_eq!(
+            connection_label(&ConnectionState::Reconnecting { attempt: 2 }).0,
+            "Reconnecting (attempt 2)…"
+        );
+        assert!(connection_label(&ConnectionState::Connected {
+            server_version: 187,
+            backend: BackendKind::Tws
+        })
+        .0
+        .contains("187"));
+    }
+}
