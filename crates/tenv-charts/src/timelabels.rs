@@ -97,16 +97,21 @@ fn minute_of_day(t: DateTime) -> i32 {
     i32::from(t.hour()) * 60 + i32::from(t.minute())
 }
 
-/// A chosen label: bar index and its mark.
+/// A chosen label: bar index, its mark and screen x.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimeLabel {
     pub index: usize,
     pub mark: TimeMark,
     pub x: f32,
+    /// `false` while selecting for a boundary that did not fit; such entries still keep less
+    /// significant labels away and are removed before [`select_labels`] returns.
+    shown: bool,
 }
 
 /// Picks labels among bars `range` (inclusive) so that no two are closer than `min_spacing`
-/// pixels, preferring more significant marks. `marks(i)` gives the mark of bar `i`, `x(i)` its
+/// pixels, preferring more significant marks. A boundary that does not fit also keeps less
+/// significant labels away from its position, so e.g. a weekly chart never shows a stray day
+/// number where a month label was left out. `marks(i)` gives the mark of bar `i`, `x(i)` its
 /// screen position. The result (sorted by x) is written into `out`, which is cleared first and
 /// can be reused across frames to avoid allocation.
 pub fn select_labels(
@@ -127,20 +132,29 @@ pub fn select_labels(
             }
             let xi = x(i);
             let pos = out.partition_point(|l| l.x < xi);
-            let left_ok = pos == 0 || xi - out[pos - 1].x >= min_spacing;
-            let right_ok = pos == out.len() || out[pos].x - xi >= min_spacing;
-            if left_ok && right_ok {
-                out.insert(
-                    pos,
-                    TimeLabel {
-                        index: i,
-                        mark: level,
-                        x: xi,
-                    },
-                );
-            }
+            // Shown labels and suppressed boundaries of more significant levels block.
+            let blocks = |l: &TimeLabel| l.shown || l.mark > level;
+            let left_ok = out[..pos]
+                .iter()
+                .rev()
+                .take_while(|l| xi - l.x < min_spacing)
+                .all(|l| !blocks(l));
+            let right_ok = out[pos..]
+                .iter()
+                .take_while(|l| l.x - xi < min_spacing)
+                .all(|l| !blocks(l));
+            out.insert(
+                pos,
+                TimeLabel {
+                    index: i,
+                    mark: level,
+                    x: xi,
+                    shown: left_ok && right_ok,
+                },
+            );
         }
     }
+    out.retain(|l| l.shown);
 }
 
 const MONTHS: [&str; 12] = [
@@ -246,8 +260,14 @@ mod tests {
         assert_eq!(TimeMark::between(Option::None, dt(2026, 1, 1, 0, 0)), Year);
         assert_eq!(TimeMark::between(Option::None, dt(2026, 3, 1, 0, 0)), Month);
         assert_eq!(TimeMark::between(Option::None, dt(2026, 3, 4, 0, 0)), Day);
-        assert_eq!(TimeMark::between(Option::None, dt(2026, 3, 4, 9, 30)), Min30);
-        assert_eq!(TimeMark::between(Option::None, dt(2026, 3, 4, 9, 31)), Minute);
+        assert_eq!(
+            TimeMark::between(Option::None, dt(2026, 3, 4, 9, 30)),
+            Min30
+        );
+        assert_eq!(
+            TimeMark::between(Option::None, dt(2026, 3, 4, 9, 31)),
+            Minute
+        );
         assert_eq!(
             TimeMark::between(Option::None, date(2026, 3, 4).at(9, 31, 5, 0)),
             None
@@ -286,6 +306,26 @@ mod tests {
         #[allow(clippy::reversed_empty_ranges)]
         select_labels(5..=4, 5.0, marks, x, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn suppressed_boundaries_keep_lesser_labels_away() {
+        // Weekly-like: month marks every 4 bars (40 px), day marks in between.
+        let marks = |i: usize| {
+            if i.is_multiple_of(4) {
+                TimeMark::Month
+            } else {
+                TimeMark::Day
+            }
+        };
+        let x = |i: usize| i as f32 * 10.0;
+        let mut out = Vec::new();
+        select_labels(0..=20, 72.0, marks, x, &mut out);
+        // Months at 0, 80, 160 fit; months at 40, 120, 200 do not, and no day label may take
+        // their place.
+        let idx: Vec<usize> = out.iter().map(|l| l.index).collect();
+        assert_eq!(idx, vec![0, 8, 16]);
+        assert!(out.iter().all(|l| l.mark == TimeMark::Month));
     }
 
     #[test]

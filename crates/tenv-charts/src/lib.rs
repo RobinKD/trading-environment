@@ -13,6 +13,8 @@
 //! Rendering touches only visible bars and does not request repaints by itself: egui repaints
 //! on input, and the app on new data.
 
+pub mod chart;
+pub mod layer;
 pub mod layout;
 pub mod scrollback;
 pub mod series;
@@ -21,6 +23,8 @@ pub mod ticks;
 pub mod timelabels;
 pub mod view;
 
+pub use chart::{Chart, ChartOutput};
+pub use layer::{ChartLayer, LayerPaintContext, PaneTarget};
 pub use scrollback::ScrollBack;
 pub use series::{BarMeta, BarSeries, RthClassifier, SeriesChange};
 pub use style::{ChartStyle, ChartType};

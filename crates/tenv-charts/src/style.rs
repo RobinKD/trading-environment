@@ -60,7 +60,7 @@ impl ChartStyle {
             down: Color32::from_rgb(239, 83, 80),
             line: Color32::from_rgb(41, 98, 255),
             volume_alpha: 110,
-            extended_hours: Color32::from_rgba_unmultiplied(70, 90, 140, 28),
+            extended_hours: Color32::from_rgba_unmultiplied(80, 100, 160, 44),
             crosshair: Color32::from_rgb(120, 123, 134),
             label_bg: Color32::from_rgb(54, 58, 69),
             label_text: Color32::from_rgb(230, 232, 238),

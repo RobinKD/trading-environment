@@ -58,13 +58,27 @@ impl ScrollBack {
         if self.in_flight || self.exhausted || now < self.not_before {
             return None;
         }
-        let threshold = Self::MIN_THRESHOLD_BARS.max(visible_bars * Self::THRESHOLD_FRACTION);
-        if left_index >= threshold {
+        if !Self::near_edge(left_index, visible_bars) {
             return None;
         }
         self.in_flight = true;
         self.not_before = now + Self::DEBOUNCE_SECS;
         Some(oldest)
+    }
+
+    fn near_edge(left_index: f64, visible_bars: f64) -> bool {
+        left_index < Self::MIN_THRESHOLD_BARS.max(visible_bars * Self::THRESHOLD_FRACTION)
+    }
+
+    /// Seconds until [`poll`](Self::poll) would issue a request that is currently held back
+    /// only by the debounce or back-off, so the caller can schedule a repaint; `None` if no
+    /// request is due.
+    pub fn retry_in(&self, left_index: f64, visible_bars: f64, now: f64) -> Option<f64> {
+        (!self.in_flight
+            && !self.exhausted
+            && now < self.not_before
+            && Self::near_edge(left_index, visible_bars))
+        .then_some(self.not_before - now)
     }
 
     /// The in-flight request returned `received` new (older) bars; zero means no more history.
@@ -128,6 +142,8 @@ mod tests {
         assert!(s.poll(0.0, 100.0, Some(t0()), 0.0).is_some());
         s.fail(1.0);
         assert_eq!(s.poll(0.0, 100.0, Some(t0()), 2.0), None);
+        assert_eq!(s.retry_in(0.0, 100.0, 2.0), Some(4.0));
+        assert_eq!(s.retry_in(500.0, 100.0, 2.0), None);
         assert!(s.poll(0.0, 100.0, Some(t0()), 6.5).is_some());
         s.complete(0, 7.0);
         assert!(s.is_exhausted());
