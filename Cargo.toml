@@ -5,6 +5,7 @@ members = [
     "crates/tenv-mock",
     "crates/tenv-indicators",
     "crates/tenv-charts",
+    "crates/tenv-app",
 ]
 
 [workspace.package]

@@ -862,6 +862,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenv-app"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "tenv-charts",
+ "tenv-core",
+ "tenv-mock",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tenv-charts"
 version = "0.1.0"
 dependencies = [
