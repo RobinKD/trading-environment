@@ -10,12 +10,22 @@ project plan and agreed decisions.
 | `crates/tenv-core` | Domain types (contracts, bars, timeframes, quotes, market-data type), exchange sessions, bar aggregation, the UI <-> backend `Command`/`Event` protocol, the `MarketDataBackend` trait and the ref-counted subscription registry |
 | `crates/tenv-mock` | Deterministic fake market-data backend (random-walk history, live 5-second bars and quotes, delayed-data simulation); used by `--mock` and tests |
 | `crates/tenv-indicators` | Pure, incremental indicators (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume MA) |
+| `crates/tenv-charts` | Chart widget drawn with egui's painter: candles / OHLC / line, volume pane, bar-index time axis in the exchange time zone, auto/manual price axis, crosshair, last-price line, extended-hours shading, pan/zoom, scroll-back |
+| `crates/tenv-app` | The `trading-environment` binary: eframe + egui_dock layout of chart panels, toolbar, status bar |
 
-The UI, SQLite store and TWS (`ibapi`) crates come in later increments.
+The SQLite store, watchlist, indicators on charts and the TWS (`ibapi`) backend come in later
+increments.
 
 ## Building and testing
 
 Requires a recent stable Rust toolchain (developed with 1.97).
+
+On Linux the window needs the X11/Wayland and OpenGL development libraries:
+
+```sh
+sudo apt install libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+    libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+```
 
 ```sh
 cargo fmt --all
@@ -29,4 +39,47 @@ updates of DST rules apply without a rebuild; a copy of the database compiled in
 the fallback when the system one is missing or lacks a zone.
 
 The tests need neither TWS nor a display: anything that would talk to TWS runs against
-`tenv-mock`, with Tokio's paused clock so simulated market time passes instantly.
+`tenv-mock`, with Tokio's paused clock so simulated market time passes instantly, and the chart
+widget is exercised through headless egui frames.
+
+## Running
+
+The TWS backend is not wired up yet, so the app currently runs on simulated data only:
+
+```sh
+cargo run --release -p tenv-app -- --mock
+```
+
+Without `--mock` it prints a short notice and exits with status 2.
+
+| Option | Meaning |
+|---|---|
+| `--mock` | Use the built-in mock market data (required for now) |
+| `--chart SYMBOL[:TF[:TYPE]]` | Chart to open at start-up; repeatable. `TF` is `1m`..`4h`, `1D`, `1W`, `1M` (default `1D`), `TYPE` is `candles`, `ohlc` or `line`. Default: `AAPL:5m` and `SPY:1D` |
+| `--seed N` | Mock: seed of the generated prices (same seed, same data) |
+| `--speed X` | Mock: simulated seconds per real second |
+| `--always-open` | Mock: every instrument trades around the clock (UI work on weekends) |
+
+Example: `cargo run --release -p tenv-app -- --mock --chart AAPL:5m --chart NQ:15m:line --chart ES:1h:ohlc`.
+
+The mock knows US stocks/ETFs (AAPL, MSFT, SPY, QQQ, ...), futures (ES, NQ, CL, GC as front
+month and continuous) and indices (SPX, NDX, VIX). NQ and NDX simulate a missing real-time
+entitlement and show a **Delayed** badge.
+
+### Using the charts
+
+| Action | How |
+|---|---|
+| Change symbol | Type in the symbol field (autocomplete list), click a result or press Enter |
+| Pan | Drag the chart; horizontal scroll |
+| Zoom | Mouse wheel or pinch (around the cursor); drag the time axis |
+| Price scale | Drag the price axis to scale (manual mode); double-click it for auto-fit |
+| Reset view | Double-click the chart (latest bars, auto-fit, follow new bars) |
+| Volume pane height | Drag the line between price and volume panes |
+| Older history | Loaded automatically when you scroll near the oldest bar |
+| Layout | Drag tabs to split or regroup; `+` in a tab bar or "+ New chart" opens a copy of the focused chart |
+
+The status bar shows the connection state and market-data lines in use (IB's default limit is
+100 concurrent lines; panels on the same symbol share one).
+
+Logging goes to stderr; set `RUST_LOG=debug` (or e.g. `RUST_LOG=tenv_app=debug`) for more.
