@@ -5,6 +5,7 @@ members = [
     "crates/tenv-mock",
     "crates/tenv-indicators",
     "crates/tenv-charts",
+    "crates/tenv-store",
     "crates/tenv-app",
 ]
 
@@ -20,6 +21,7 @@ tenv-core = { path = "crates/tenv-core" }
 tenv-mock = { path = "crates/tenv-mock" }
 tenv-indicators = { path = "crates/tenv-indicators" }
 tenv-charts = { path = "crates/tenv-charts" }
+tenv-store = { path = "crates/tenv-store" }
 
 # External crates (latest stable versions verified on crates.io on 2026-12-02;
 # Cargo.lock is committed so builds are reproducible).
@@ -29,6 +31,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1.44"
+serde_json = "1.0.154"
+
+# Storage: SQLite compiled in (`bundled`), so no system libsqlite3 is needed. Latest release on
+# crates.io on 2026-12-04 (MSRV 1.89).
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # UI. egui_dock 0.23 requires egui 0.38: keep egui, eframe and egui_dock in lockstep.
 egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
@@ -45,7 +52,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Dev / benchmarking
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-serde_json = "1.0.154"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
