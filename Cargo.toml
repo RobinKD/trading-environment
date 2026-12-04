@@ -52,3 +52,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+# The mock generates years of minute-level random walks on a first daily/weekly load; unoptimized
+# that takes seconds in a debug build. Optimizing it (and jiff, which it calls per minute) keeps
+# `cargo run -- --mock` responsive without affecting debugging of the other crates.
+[profile.dev.package.tenv-mock]
+opt-level = 2
+
+[profile.dev.package.jiff]
+opt-level = 2
