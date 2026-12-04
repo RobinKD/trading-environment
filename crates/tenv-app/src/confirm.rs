@@ -109,9 +109,9 @@ impl Confirm {
         self.pending = None;
     }
 
-    /// Draws the pending confirmation as a modal dialog. Enter or the confirm button confirms
-    /// (Enter on a focused "Cancel" cancels); Escape, "Cancel" or a click outside the dialog
-    /// cancels. Returns the answer given in this frame, if any.
+    /// Draws the pending confirmation as a modal dialog. Enter (a new press, not key repeat) or
+    /// the confirm button confirms (Enter on a focused "Cancel" cancels); Escape, "Cancel" or a
+    /// click outside the dialog cancels. Returns the answer given in this frame, if any.
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let c = self.pending.as_ref()?;
         // Input of the frame that opened the dialog belongs to whatever opened it.
@@ -135,7 +135,7 @@ impl Confirm {
         });
         self.dialog_rect = Some(modal.inner);
         if live && answer.is_none() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            if consume_enter_press(ctx) {
                 answer = Some(true);
             } else if modal.should_close() {
                 answer = Some(false);
@@ -149,6 +149,29 @@ impl Confirm {
             }
         }
     }
+}
+
+/// Consumes this frame's Enter presses; `true` if one of them is a new press. Key-repeat events
+/// of a held Enter (e.g. the one that submitted the "Save as" field and opened the dialog) do
+/// not count, so holding Enter cannot confirm a dialog.
+fn consume_enter_press(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let mut new_press = false;
+        i.events.retain(|e| match e {
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if modifiers.matches_logically(Modifiers::NONE) => {
+                new_press |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        new_press
+    })
 }
 
 #[cfg(test)]
@@ -171,14 +194,19 @@ mod tests {
         }))
     }
 
-    fn key(key: Key) -> Vec<Event> {
-        vec![Event::Key {
+    fn key_event(key: Key, pressed: bool) -> Event {
+        Event::Key {
             key,
             physical_key: None,
-            pressed: true,
+            pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
-        }]
+        }
+    }
+
+    /// A key pressed and released.
+    fn key(key: Key) -> Vec<Event> {
+        vec![key_event(key, true), key_event(key, false)]
     }
 
     fn click(at: egui::Pos2) -> Vec<Event> {
@@ -292,5 +320,26 @@ mod tests {
             Some(Answer::Cancelled)
         );
         assert!(!c.is_pending());
+    }
+
+    #[test]
+    fn held_enter_does_not_confirm() {
+        let ctx = egui::Context::default();
+        let mut c = Confirm::default();
+        c.request(delete_layout("Swing"));
+        // Enter goes down in the "Save as" field (opening the dialog) and is held: the OS sends
+        // key-repeat presses, which are not a new decision.
+        assert_eq!(frame(&ctx, &mut c, vec![key_event(Key::Enter, true)]), None);
+        for _ in 0..3 {
+            let repeat = vec![key_event(Key::Enter, true)];
+            assert_eq!(frame(&ctx, &mut c, repeat), None, "held Enter");
+        }
+        assert_eq!(
+            frame(&ctx, &mut c, vec![key_event(Key::Enter, false)]),
+            None
+        );
+        assert!(c.is_pending());
+        // A new press confirms.
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), deleted("Swing"));
     }
 }
