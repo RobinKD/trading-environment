@@ -4,7 +4,8 @@ use egui::{Color32, RichText, Ui, WidgetText};
 use egui_dock::tab_viewer::OnCloseResponse;
 use egui_dock::{DockArea, DockState, NodeIndex, NodePath, Style, TabViewer};
 use tenv_core::{
-    BackendHandle, BackendKind, Command, ConnectionConfig, ConnectionState, Event, Timeframe,
+    BackendHandle, BackendKind, Command, ConnectionConfig, ConnectionState, Event, LineUsage,
+    Timeframe,
 };
 
 use crate::args::ChartSpec;
@@ -107,7 +108,7 @@ impl TradingApp {
             ui.separator();
             match self.state.lines() {
                 Some(l) => {
-                    let color = if l.used * 10 >= l.limit * 9 {
+                    let color = if near_line_limit(l) {
                         Color32::from_rgb(255, 152, 0)
                     } else {
                         ui.visuals().text_color()
@@ -131,6 +132,12 @@ impl TradingApp {
             }
         });
     }
+}
+
+/// At least 90 % of the market-data lines are in use. Widened to `u128` so counts reported by
+/// the backend cannot overflow (a panic in debug builds).
+fn near_line_limit(l: LineUsage) -> bool {
+    (l.used as u128) * 10 >= (l.limit as u128) * 9
 }
 
 /// A small filled circle (the default fonts have no bullet glyph).
@@ -335,6 +342,16 @@ mod tests {
             .collect();
         assert_eq!(urls, ["https://example.com"]);
         assert_eq!(commands.len(), 2, "other commands kept");
+    }
+
+    #[test]
+    fn line_usage_warning_never_overflows() {
+        let l = |used, limit| LineUsage { used, limit };
+        assert!(!near_line_limit(l(89, 100)));
+        assert!(near_line_limit(l(90, 100)));
+        assert!(near_line_limit(l(usize::MAX, usize::MAX)));
+        assert!(!near_line_limit(l(1, usize::MAX)));
+        assert!(near_line_limit(l(usize::MAX, 0)));
     }
 
     #[test]
