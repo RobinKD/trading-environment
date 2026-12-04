@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tenv_app::confirm::PendingAction;
 use tenv_app::layout::{DEFAULT_LAYOUT_NAME, LAYOUT_VERSION};
+use tenv_app::watchlist::WatchlistAction;
 use tenv_app::{ChartSpec, TradingApp};
 use tenv_core::BackendHandle;
 use tenv_store::{Store, DB_FILE_NAME};
@@ -89,6 +91,170 @@ fn layout_is_saved_on_exit_and_reopened() {
         .map(|l| l.name)
         .collect();
     assert_eq!(names.len(), 2);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+fn stored_json(app: &TradingApp, name: &str) -> Option<String> {
+    app.store()
+        .load_layout_json(name)
+        .unwrap()
+        .map(|(_, json)| json)
+}
+
+fn pending(app: &TradingApp) -> Option<(PendingAction, String)> {
+    app.pending_confirmation()
+        .map(|c| (c.action.clone(), c.message.clone()))
+}
+
+#[test]
+fn layout_actions_that_lose_data_ask_first() {
+    let db = scratch("confirm");
+    let (mut app, _ctx) = app(&db, &[]);
+    assert!(!app.layout_has_changes(), "the start-up layout is clean");
+    app.save_on_exit();
+    app.save_layout_as("Swing").unwrap();
+    app.new_watchlist();
+    assert!(app.layout_has_changes());
+    let swing_with_two = summary(&app);
+    // Saving under the open layout's own name needs no confirmation.
+    assert_eq!(
+        app.request_save_layout_as("Swing"),
+        Some(Ok("Layout `Swing` saved".to_owned()))
+    );
+    assert!(app.pending_confirmation().is_none());
+    assert!(!app.layout_has_changes());
+
+    // "Save as" onto another existing layout asks; cancel keeps the stored one.
+    let default_json = stored_json(&app, DEFAULT_LAYOUT_NAME);
+    assert_eq!(app.request_save_layout_as(DEFAULT_LAYOUT_NAME), None);
+    assert_eq!(
+        pending(&app),
+        Some((
+            PendingAction::SaveLayoutAs {
+                name: DEFAULT_LAYOUT_NAME.to_owned()
+            },
+            "A layout named Default already exists. Replace it with the current layout?".to_owned()
+        ))
+    );
+    app.cancel_pending();
+    assert!(app.pending_confirmation().is_none());
+    assert_eq!(stored_json(&app, DEFAULT_LAYOUT_NAME), default_json);
+    assert_eq!(app.layout_name(), Some("Swing"));
+    // A new name saves right away.
+    assert!(matches!(app.request_save_layout_as("Fresh"), Some(Ok(_))));
+    assert_eq!(app.layout_name(), Some("Fresh"));
+
+    // A clean layout is replaced without asking.
+    assert_eq!(
+        app.request_load_layout(DEFAULT_LAYOUT_NAME),
+        Some(Ok("Layout `Default` loaded".to_owned()))
+    );
+    assert_eq!(app.dock().iter_all_tabs().count(), 3);
+
+    // A layout with unsaved changes is not replaced until the user confirms.
+    app.new_chart();
+    assert!(app.layout_has_changes());
+    let dirty = summary(&app);
+    assert_eq!(app.request_load_layout("Swing"), None);
+    assert_eq!(
+        pending(&app).map(|p| p.1),
+        Some("The layout Default has unsaved changes. Discard them and load Swing?".to_owned())
+    );
+    app.cancel_pending();
+    assert_eq!(summary(&app), dirty);
+    assert_eq!(app.layout_name(), Some(DEFAULT_LAYOUT_NAME));
+    // Re-loading the open layout to drop the changes asks too.
+    assert_eq!(app.request_load_layout(DEFAULT_LAYOUT_NAME), None);
+    assert_eq!(
+        pending(&app).map(|p| p.1),
+        Some("The layout Default has unsaved changes. Discard them and reload Default?".to_owned())
+    );
+    app.cancel_pending();
+    assert_eq!(app.request_load_layout("Swing"), None);
+    assert_eq!(
+        app.confirm_pending(),
+        Some(Ok("Layout `Swing` loaded".to_owned()))
+    );
+    assert_eq!(summary(&app), swing_with_two);
+    assert_eq!(app.layout_name(), Some("Swing"));
+    assert!(!app.layout_has_changes());
+
+    // Deleting a saved layout asks; the open one cannot be deleted.
+    assert!(matches!(app.request_delete_layout("Swing"), Some(Err(_))));
+    assert!(app.pending_confirmation().is_none());
+    assert_eq!(app.request_delete_layout("Fresh"), None);
+    assert_eq!(
+        pending(&app).map(|p| p.1),
+        Some("Delete the saved layout Fresh? This cannot be undone.".to_owned())
+    );
+    app.cancel_pending();
+    assert!(stored_json(&app, "Fresh").is_some());
+    app.request_delete_layout("Fresh");
+    // Another request while one is pending is dropped, not queued.
+    app.request_delete_layout(DEFAULT_LAYOUT_NAME);
+    assert_eq!(
+        app.confirm_pending(),
+        Some(Ok("Layout `Fresh` deleted".to_owned()))
+    );
+    assert!(stored_json(&app, "Fresh").is_none());
+    assert!(stored_json(&app, DEFAULT_LAYOUT_NAME).is_some());
+    assert_eq!(app.confirm_pending(), None, "nothing left to confirm");
+
+    // The confirmed overwrite replaces the stored layout.
+    assert_eq!(app.request_save_layout_as(DEFAULT_LAYOUT_NAME), None);
+    assert_eq!(
+        app.confirm_pending(),
+        Some(Ok("Layout `Default` saved".to_owned()))
+    );
+    assert_ne!(stored_json(&app, DEFAULT_LAYOUT_NAME), default_json);
+    assert_eq!(app.layout_name(), Some(DEFAULT_LAYOUT_NAME));
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn watchlist_deletions_ask_first() {
+    let db = scratch("confirm-wl");
+    let (mut app, _ctx) = app(&db, &[]);
+    let wl = app.state().watchlists().next().unwrap().id();
+    let rows = |app: &TradingApp| app.state().watchlist(wl).unwrap().rows().len();
+    let before = rows(&app);
+    let first = app.state().watchlist(wl).unwrap().rows()[0].item;
+    app.state_mut()
+        .watchlist_mut(wl)
+        .unwrap()
+        .push_action(WatchlistAction::RemoveItem(first));
+    app.after_changes();
+    assert!(app.pending_confirmation().is_some());
+    app.cancel_pending();
+    assert_eq!(rows(&app), before);
+
+    app.state_mut()
+        .watchlist_mut(wl)
+        .unwrap()
+        .push_action(WatchlistAction::RemoveItem(first));
+    app.after_changes();
+    assert_eq!(app.confirm_pending(), None);
+    assert_eq!(rows(&app), before - 1);
+
+    app.state_mut()
+        .watchlist_mut(wl)
+        .unwrap()
+        .push_action(WatchlistAction::DeleteList);
+    app.after_changes();
+    assert!(matches!(
+        pending(&app),
+        Some((PendingAction::DeleteWatchlist { .. }, _))
+    ));
+    app.cancel_pending();
+    assert_eq!(app.store().watchlists().unwrap().len(), 1);
+    app.state_mut()
+        .watchlist_mut(wl)
+        .unwrap()
+        .push_action(WatchlistAction::DeleteList);
+    app.after_changes();
+    app.confirm_pending();
+    assert!(app.store().watchlists().unwrap().is_empty());
+    assert!(app.state().watchlist(wl).unwrap().list_id().is_none());
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 

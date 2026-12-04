@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 use tenv_core::{BackendError, ConnectionState, ContractRef, Event, LineUsage, Timeframe};
 use tenv_store::{Store, WatchlistId, WatchlistItem};
 
+use crate::confirm::{Confirmation, PendingAction};
 use crate::linking::{propagation_targets, watchlist_targets, ClickTarget, LinkGroup};
 use crate::panel::{ChartPanel, PanelId};
 use crate::sink::CommandSink;
-use crate::watchlist::{WatchlistAction, WatchlistPanel};
+use crate::watchlist::{RowKind, WatchlistAction, WatchlistPanel};
 
 /// Timeframe of a chart opened by a watchlist click when no chart can take the symbol.
 pub const WATCHLIST_CHART_TIMEFRAME: Timeframe = Timeframe::Day1;
@@ -32,6 +33,8 @@ pub struct AppState {
     /// Last error not tied to a panel request.
     last_error: Option<String>,
     always_open: bool,
+    /// Destructive watchlist actions held back until the user confirms them.
+    confirm_requests: Vec<Confirmation>,
 }
 
 impl AppState {
@@ -45,6 +48,7 @@ impl AppState {
             last_chart: None,
             last_error: None,
             always_open,
+            confirm_requests: Vec::new(),
         }
     }
 
@@ -269,12 +273,103 @@ impl AppState {
             .collect();
         for (panel, actions) in queued {
             for action in actions {
+                if action.needs_confirmation() {
+                    if let Some(c) = self.watchlist_confirmation(panel, &action) {
+                        self.confirm_requests.push(c);
+                    }
+                    continue;
+                }
                 if let Some(id) = self.watchlist_action(panel, action, store, sink) {
                     new_charts.push(id);
                 }
             }
         }
         new_charts
+    }
+
+    /// Takes the destructive watchlist actions held back by
+    /// [`process_watchlist_actions`](Self::process_watchlist_actions), each with the question
+    /// to ask. Carry out confirmed ones with [`apply_confirmed`](Self::apply_confirmed).
+    pub fn take_confirmation_requests(&mut self) -> Vec<Confirmation> {
+        std::mem::take(&mut self.confirm_requests)
+    }
+
+    /// The question for a destructive watchlist action, naming the object; `None` when there is
+    /// nothing to act on (closed panel, no list, unknown row) or the action is not destructive.
+    pub fn watchlist_confirmation(
+        &self,
+        panel: PanelId,
+        action: &WatchlistAction,
+    ) -> Option<Confirmation> {
+        let p = self.watchlists.get(&panel)?;
+        let list = p.list_id()?;
+        let list_name = p.name();
+        match action {
+            WatchlistAction::RemoveItem(item) => {
+                let row = p.rows().iter().find(|r| r.item == *item)?;
+                let action = PendingAction::RemoveWatchlistItem { panel, item: *item };
+                Some(match &row.kind {
+                    RowKind::Symbol(s) => Confirmation::new(
+                        action,
+                        "Remove symbol",
+                        format!("Remove {} from {list_name}?", s.contract.display_name()),
+                        "Remove",
+                    ),
+                    RowKind::Section(name) => Confirmation::new(
+                        action,
+                        "Remove section",
+                        format!(
+                            "Remove section {name} from {list_name}? \
+                             Its symbols stay in the list."
+                        ),
+                        "Remove",
+                    ),
+                })
+            }
+            WatchlistAction::DeleteList => {
+                let symbols = p.rows().iter().filter(|r| r.symbol().is_some()).count();
+                let plural = if symbols == 1 { "" } else { "s" };
+                Some(Confirmation::new(
+                    PendingAction::DeleteWatchlist { panel, list },
+                    "Delete watchlist",
+                    format!(
+                        "Delete the watchlist {list_name} with its {symbols} symbol{plural}? \
+                         This cannot be undone."
+                    ),
+                    "Delete",
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Carries out a confirmed watchlist action (layout actions are ignored: the app handles
+    /// them). A list is only deleted if the panel still shows the list the user was asked about.
+    pub fn apply_confirmed(
+        &mut self,
+        action: &PendingAction,
+        store: &mut Store,
+        sink: &dyn CommandSink,
+    ) {
+        match action {
+            PendingAction::RemoveWatchlistItem { panel, item } => {
+                self.watchlist_action(*panel, WatchlistAction::RemoveItem(*item), store, sink);
+            }
+            PendingAction::DeleteWatchlist { panel, list } => {
+                let shows = self
+                    .watchlists
+                    .get(panel)
+                    .is_some_and(|p| p.list_id() == Some(*list));
+                if shows {
+                    self.watchlist_action(*panel, WatchlistAction::DeleteList, store, sink);
+                } else {
+                    tracing::warn!("watchlist changed before its deletion was confirmed");
+                }
+            }
+            PendingAction::DeleteLayout { .. }
+            | PendingAction::LoadLayout { .. }
+            | PendingAction::SaveLayoutAs { .. } => {}
+        }
     }
 
     fn watchlist_action(
@@ -540,6 +635,95 @@ mod tests {
         assert!(!s.is_connected());
         s.apply(connected(), &rec);
         assert!(s.last_error().is_none());
+    }
+
+    #[test]
+    fn destructive_watchlist_actions_wait_for_confirmation() {
+        let rec = Recorder::default();
+        let mut store = Store::open_in_memory().unwrap();
+        let list = store.create_watchlist("Swing").unwrap();
+        let section = store
+            .add_item(list, &WatchlistItem::Section("Tech".into()), None)
+            .unwrap();
+        let aapl = store
+            .add_item(
+                list,
+                &WatchlistItem::Symbol(ContractRef::stock("AAPL", "NASDAQ")),
+                None,
+            )
+            .unwrap();
+        let mut s = AppState::new(false);
+        s.apply(connected(), &rec);
+        let wl = s.add_watchlist_panel(Some(list), LinkGroup::None, &store, &rec);
+        let quote_req = rec
+            .take()
+            .into_iter()
+            .find_map(|c| match c {
+                Command::SubscribeQuotes { req_id, .. } => Some(req_id),
+                _ => None,
+            })
+            .unwrap();
+        let rows = |s: &AppState| s.watchlist(wl).unwrap().rows().len();
+
+        // Requested: nothing changes, the question names the symbol and the list.
+        let w = s.watchlist_mut(wl).unwrap();
+        w.push_action(WatchlistAction::RemoveItem(aapl));
+        w.push_action(WatchlistAction::RemoveItem(section));
+        w.push_action(WatchlistAction::DeleteList);
+        s.process_watchlist_actions(&mut store, &rec);
+        assert_eq!(rows(&s), 2);
+        assert!(rec.take().is_empty(), "the quote line is kept");
+        assert_eq!(store.watchlist(list).unwrap().unwrap().entries.len(), 2);
+        let requests = s.take_confirmation_requests();
+        assert!(s.take_confirmation_requests().is_empty());
+        let questions: Vec<&str> = requests.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(
+            questions,
+            [
+                "Remove AAPL from Swing?",
+                "Remove section Tech from Swing? Its symbols stay in the list.",
+                "Delete the watchlist Swing with its 1 symbol? This cannot be undone.",
+            ]
+        );
+        assert_eq!(
+            requests[0].action,
+            PendingAction::RemoveWatchlistItem {
+                panel: wl,
+                item: aapl
+            }
+        );
+
+        // Confirmed: the row goes and its line is released.
+        s.apply_confirmed(&requests[0].action, &mut store, &rec);
+        assert_eq!(rows(&s), 1);
+        assert_eq!(
+            rec.take(),
+            [Command::UnsubscribeQuotes { req_id: quote_req }]
+        );
+
+        // A list deletion confirmed after the panel switched lists deletes nothing.
+        let other = store.create_watchlist("Other").unwrap();
+        s.watchlist_mut(wl)
+            .unwrap()
+            .push_action(WatchlistAction::SelectList(other));
+        s.process_watchlist_actions(&mut store, &rec);
+        s.apply_confirmed(&requests[2].action, &mut store, &rec);
+        assert!(store.watchlist(list).unwrap().is_some());
+        // Back on the list, the confirmed deletion goes through.
+        s.watchlist_mut(wl)
+            .unwrap()
+            .push_action(WatchlistAction::SelectList(list));
+        s.process_watchlist_actions(&mut store, &rec);
+        s.apply_confirmed(&requests[2].action, &mut store, &rec);
+        assert!(store.watchlist(list).unwrap().is_none());
+
+        // Unknown rows and non-destructive actions have no question.
+        assert!(s
+            .watchlist_confirmation(wl, &WatchlistAction::RemoveItem(9999))
+            .is_none());
+        assert!(s
+            .watchlist_confirmation(wl, &WatchlistAction::RenameList("X".into()))
+            .is_none());
     }
 
     #[test]

@@ -136,14 +136,25 @@ pub enum WatchlistAction {
     Open(ContractRef),
 }
 
-/// An inline prompt of the watchlist panel (text being edited, or a confirmation).
+impl WatchlistAction {
+    /// Whether the action deletes something, so the user must confirm it first (see
+    /// [`crate::confirm`]).
+    pub fn needs_confirmation(&self) -> bool {
+        matches!(
+            self,
+            WatchlistAction::DeleteList | WatchlistAction::RemoveItem(_)
+        )
+    }
+}
+
+/// An inline text prompt of the watchlist panel (deletions are confirmed in a modal dialog
+/// instead, see [`crate::confirm`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditPrompt {
     NewList(String),
     RenameList(String),
     AddSection(String),
     RenameSection(ItemId, String),
-    ConfirmDeleteList,
 }
 
 /// Symbol field state for adding symbols.

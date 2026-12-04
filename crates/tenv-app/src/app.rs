@@ -11,7 +11,8 @@ use tenv_core::{
 use tenv_store::{Store, WatchlistSummary};
 
 use crate::args::ChartSpec;
-use crate::layout;
+use crate::confirm::{Answer, Confirm, Confirmation, PendingAction};
+use crate::layout::{self, Layout};
 use crate::linking::LinkGroup;
 use crate::panel::PanelId;
 use crate::sink::CommandSink;
@@ -36,7 +37,17 @@ pub struct TradingApp {
     lists: Vec<WatchlistSummary>,
     /// Text of the "Save layout as" field.
     save_as: String,
+    /// The destructive action waiting for the user's confirmation, if any.
+    confirm: Confirm,
+    /// The layout as last saved or loaded (with the current panel ids), to tell whether
+    /// replacing it would discard changes. `None`: nothing could be captured.
+    clean_layout: Option<Layout>,
 }
+
+/// Result of a command that may need confirmation first: `None` while it waits for the user's
+/// answer (or when there is nothing to report), else the message for the status bar (`Err` for
+/// failures).
+pub type Outcome = Option<Result<String, String>>;
 
 impl TradingApp {
     /// Builds the app: seeds the default watchlist on first start, opens the start-up layout
@@ -66,13 +77,21 @@ impl TradingApp {
             layout_message: start.error.map(|e| (e, true)),
             lists: Vec::new(),
             save_as: String::new(),
+            confirm: Confirm::default(),
+            clean_layout: None,
         };
+        app.mark_layout_clean();
         app.refresh_lists();
         app
     }
 
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    /// The app state, e.g. to queue panel actions (applied by [`after_changes`](Self::after_changes)).
+    pub fn state_mut(&mut self) -> &mut AppState {
+        &mut self.state
     }
 
     pub fn dock(&self) -> &DockState<PanelId> {
@@ -107,8 +126,9 @@ impl TradingApp {
         more
     }
 
-    /// Linking and watchlist changes queued by events or the UI.
-    fn after_changes(&mut self) {
+    /// Linking and watchlist changes queued by events or the UI. Destructive watchlist
+    /// actions are held back for confirmation.
+    pub fn after_changes(&mut self) {
         self.state.propagate_links(&self.backend);
         let had_actions = self.state.watchlists().any(|w| w.has_actions());
         if had_actions {
@@ -118,16 +138,110 @@ impl TradingApp {
             {
                 self.dock.push_to_focused_leaf(id);
             }
+            for c in self.state.take_confirmation_requests() {
+                self.confirm.request(c);
+            }
             self.refresh_lists();
         }
     }
 
-    /// Saves the current layout as `name` (and makes it the layout saved on exit).
+    /// The action waiting for the user's confirmation, with its question.
+    pub fn pending_confirmation(&self) -> Option<&Confirmation> {
+        self.confirm.pending()
+    }
+
+    /// The user confirmed the pending action: carries it out and returns its outcome.
+    pub fn confirm_pending(&mut self) -> Outcome {
+        let action = self.confirm.confirm()?;
+        self.execute(action)
+    }
+
+    /// The user cancelled the pending action: nothing changes.
+    pub fn cancel_pending(&mut self) {
+        self.confirm.cancel();
+    }
+
+    fn execute(&mut self, action: PendingAction) -> Outcome {
+        match action {
+            PendingAction::RemoveWatchlistItem { .. } | PendingAction::DeleteWatchlist { .. } => {
+                self.state
+                    .apply_confirmed(&action, &mut self.store, &self.backend);
+                self.refresh_lists();
+                None
+            }
+            PendingAction::DeleteLayout { name } => Some(self.delete_layout(&name)),
+            PendingAction::LoadLayout { name } => Some(
+                self.load_layout(&name)
+                    .map(|()| format!("Layout `{name}` loaded")),
+            ),
+            PendingAction::SaveLayoutAs { name } => Some(
+                self.save_layout_as(&name)
+                    .map(|()| format!("Layout `{name}` saved")),
+            ),
+        }
+    }
+
+    /// Remembers the current layout as the saved state (no unsaved changes).
+    fn mark_layout_clean(&mut self) {
+        self.clean_layout = layout::capture(&self.state, &self.dock);
+    }
+
+    /// Whether the current layout differs from the one last saved or loaded (see
+    /// [`layout::has_changes`]). Captures the layout, so it is meant for menu actions rather
+    /// than every frame.
+    pub fn layout_has_changes(&self) -> bool {
+        match (&self.clean_layout, layout::capture(&self.state, &self.dock)) {
+            (Some(clean), Some(current)) => layout::has_changes(clean, &current),
+            (None, Some(_)) => true,
+            (_, None) => false,
+        }
+    }
+
+    /// Saves the current layout as `name` (and makes it the layout saved on exit), replacing a
+    /// stored layout of that name without asking; the menu goes through
+    /// [`request_save_layout_as`](Self::request_save_layout_as).
     pub fn save_layout_as(&mut self, name: &str) -> Result<(), String> {
         let name = tenv_store::validate_name(name).map_err(|e| e.to_string())?;
         layout::save_named(&self.state, &self.dock, &self.store, &name)?;
         self.layout_name = Some(name);
+        self.mark_layout_clean();
         Ok(())
+    }
+
+    /// "Save layout as": saves right away unless another stored layout has that name, which is
+    /// only replaced after confirmation. The open layout's own name is a plain save.
+    pub fn request_save_layout_as(&mut self, name: &str) -> Outcome {
+        let name = match tenv_store::validate_name(name) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let own = self.layout_name.as_deref() == Some(name.as_str());
+        let exists = match self.layout_exists(&name) {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        };
+        if exists && !own {
+            self.confirm.request(Confirmation::new(
+                PendingAction::SaveLayoutAs { name: name.clone() },
+                "Overwrite layout",
+                format!(
+                    "A layout named {name} already exists. Replace it with the current layout?"
+                ),
+                "Overwrite",
+            ));
+            return None;
+        }
+        Some(
+            self.save_layout_as(&name)
+                .map(|()| format!("Layout `{name}` saved")),
+        )
+    }
+
+    fn layout_exists(&self, name: &str) -> Result<bool, String> {
+        self.store
+            .layouts()
+            .map(|l| l.iter().any(|l| l.name == name))
+            .map_err(|e| e.to_string())
     }
 
     /// Saves the current layout under its name; `Err` if it has none yet.
@@ -140,12 +254,70 @@ impl TradingApp {
         Ok(name)
     }
 
-    /// Replaces the panels with stored layout `name`.
+    /// Replaces the panels with stored layout `name`, discarding unsaved changes without
+    /// asking; the menu goes through [`request_load_layout`](Self::request_load_layout).
     pub fn load_layout(&mut self, name: &str) -> Result<(), String> {
         let dock = layout::load_named(&mut self.state, &self.store, name, &self.backend)?;
         self.dock = dock;
         self.layout_name = Some(name.to_owned());
+        self.mark_layout_clean();
         Ok(())
+    }
+
+    /// Loads stored layout `name` (the open one too, to revert to it): right away if the
+    /// current layout has no unsaved changes, else after confirmation.
+    pub fn request_load_layout(&mut self, name: &str) -> Outcome {
+        if self.layout_has_changes() {
+            let message = match self.layout_name.as_deref() {
+                Some(current) if current == name => format!(
+                    "The layout {name} has unsaved changes. Discard them and reload {name}?"
+                ),
+                Some(current) => format!(
+                    "The layout {current} has unsaved changes. Discard them and load {name}?"
+                ),
+                None => format!("The current layout is not saved. Discard it and load {name}?"),
+            };
+            self.confirm.request(Confirmation::new(
+                PendingAction::LoadLayout {
+                    name: name.to_owned(),
+                },
+                "Unsaved layout changes",
+                message,
+                "Discard and load",
+            ));
+            return None;
+        }
+        Some(
+            self.load_layout(name)
+                .map(|()| format!("Layout `{name}` loaded")),
+        )
+    }
+
+    /// Asks to delete stored layout `name` (the open layout cannot be deleted).
+    pub fn request_delete_layout(&mut self, name: &str) -> Outcome {
+        if self.layout_name.as_deref() == Some(name) {
+            return Some(Err("the open layout cannot be deleted".to_owned()));
+        }
+        self.confirm.request(Confirmation::new(
+            PendingAction::DeleteLayout {
+                name: name.to_owned(),
+            },
+            "Delete layout",
+            format!("Delete the saved layout {name}? This cannot be undone."),
+            "Delete",
+        ));
+        None
+    }
+
+    fn delete_layout(&mut self, name: &str) -> Result<String, String> {
+        if self.layout_name.as_deref() == Some(name) {
+            return Err("the open layout cannot be deleted".to_owned());
+        }
+        match self.store.delete_layout(name) {
+            Ok(true) => Ok(format!("Layout `{name}` deleted")),
+            Ok(false) => Err(format!("layout `{name}` not found")),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Saves the layout under its name, if it has one (app exit).
@@ -158,7 +330,7 @@ impl TradingApp {
     }
 
     /// Opens a new chart: a copy of the focused chart's symbol and timeframe, or SPY daily.
-    fn new_chart(&mut self) {
+    pub fn new_chart(&mut self) {
         let focused = self
             .dock
             .find_active_focused()
@@ -183,11 +355,18 @@ impl TradingApp {
         self.dock.push_to_focused_leaf(id);
     }
 
-    fn new_watchlist(&mut self) {
+    /// Opens a new watchlist panel on the first list.
+    pub fn new_watchlist(&mut self) {
         let id = self
             .state
             .add_watchlist_panel(None, LinkGroup::None, &self.store, &self.backend);
         self.dock.push_to_focused_leaf(id);
+    }
+
+    fn report_outcome(&mut self, outcome: Outcome) {
+        if let Some(r) = outcome {
+            self.report(r);
+        }
     }
 
     fn report(&mut self, r: Result<String, String>) {
@@ -239,16 +418,18 @@ impl TradingApp {
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Save as").clicked() || enter) && !self.save_as.trim().is_empty() {
                     let name = self.save_as.trim().to_owned();
-                    let r = self
-                        .save_layout_as(&name)
-                        .map(|()| format!("Layout `{name}` saved"));
-                    if r.is_ok() {
+                    let outcome = self.request_save_layout_as(&name);
+                    if !matches!(outcome, Some(Err(_))) {
                         self.save_as.clear();
                     }
-                    self.report(r);
+                    self.report_outcome(outcome);
                     ui.close();
                 }
             });
+            // Captured only while the menu is open.
+            if self.layout_has_changes() {
+                ui.label(RichText::new("Unsaved changes").weak().italics());
+            }
             ui.separator();
             let layouts = match self.store.layouts() {
                 Ok(l) => l,
@@ -279,19 +460,14 @@ impl TradingApp {
                 });
             }
             if let Some(name) = load {
-                let r = self
-                    .load_layout(&name)
-                    .map(|()| format!("Layout `{name}` loaded"));
-                self.report(r);
+                let outcome = self.request_load_layout(&name);
+                self.report_outcome(outcome);
                 ui.close();
             }
             if let Some(name) = delete {
-                let r = self
-                    .store
-                    .delete_layout(&name)
-                    .map(|_| format!("Layout `{name}` deleted"))
-                    .map_err(|e| e.to_string());
-                self.report(r);
+                let outcome = self.request_delete_layout(&name);
+                self.report_outcome(outcome);
+                ui.close();
             }
         });
     }
@@ -470,6 +646,10 @@ impl eframe::App for TradingApp {
         }
         // Symbol changes and watchlist actions made in this frame's UI.
         self.after_changes();
+        if let Some(Answer::Confirmed(action)) = self.confirm.ui(ui.ctx()) {
+            let outcome = self.execute(action);
+            self.report_outcome(outcome);
+        }
         ui.ctx().output_mut(drop_unsafe_open_urls);
     }
 

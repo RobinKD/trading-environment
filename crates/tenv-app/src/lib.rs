@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod args;
+pub mod confirm;
 pub mod layout;
 pub mod linking;
 pub mod panel;

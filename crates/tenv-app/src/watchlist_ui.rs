@@ -121,7 +121,7 @@ impl WatchlistPanel {
                 .add_enabled(has_list, egui::Button::new("Delete list"))
                 .clicked()
             {
-                self.prompt = Some(EditPrompt::ConfirmDeleteList);
+                self.push_action(WatchlistAction::DeleteList);
                 ui.close();
             }
         })
@@ -195,31 +195,22 @@ impl WatchlistPanel {
         let mut keep = true;
         ui.horizontal(|ui| {
             let (label, text) = match &mut prompt {
-                EditPrompt::NewList(t) => ("New list:", Some(t)),
-                EditPrompt::RenameList(t) => ("Rename list:", Some(t)),
-                EditPrompt::AddSection(t) => ("Section:", Some(t)),
-                EditPrompt::RenameSection(_, t) => ("Rename section:", Some(t)),
-                EditPrompt::ConfirmDeleteList => ("Delete this watchlist?", None),
+                EditPrompt::NewList(t) => ("New list:", t),
+                EditPrompt::RenameList(t) => ("Rename list:", t),
+                EditPrompt::AddSection(t) => ("Section:", t),
+                EditPrompt::RenameSection(_, t) => ("Rename section:", t),
             };
             ui.label(label);
-            let mut submit = false;
-            if let Some(t) = text {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(t)
-                        .desired_width(140.0)
-                        .char_limit(tenv_store::MAX_NAME_LEN),
-                );
-                if !resp.has_focus() && !resp.lost_focus() {
-                    resp.request_focus();
-                }
-                submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let resp = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(140.0)
+                    .char_limit(tenv_store::MAX_NAME_LEN),
+            );
+            if !resp.has_focus() && !resp.lost_focus() {
+                resp.request_focus();
             }
-            let ok = if matches!(prompt, EditPrompt::ConfirmDeleteList) {
-                "Delete"
-            } else {
-                "OK"
-            };
-            if ui.button(ok).clicked() || submit {
+            let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("OK").clicked() || submit {
                 if let Some(action) = prompt_action(&prompt) {
                     self.push_action(action);
                 }
@@ -385,9 +376,10 @@ impl WatchlistPanel {
             && !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.key_pressed(Key::Delete));
         if delete {
+            // The row stays selected while the removal waits for confirmation; reloading the
+            // list after the removal clears the selection of a row that is gone.
             if let Some(sel) = self.selected() {
                 self.push_action(WatchlistAction::RemoveItem(sel));
-                self.select(None);
             }
         }
     }
@@ -430,7 +422,6 @@ pub fn prompt_action(prompt: &EditPrompt) -> Option<WatchlistAction> {
         EditPrompt::RenameSection(id, t) => {
             named(t).map(|n| WatchlistAction::RenameSection(*id, n))
         }
-        EditPrompt::ConfirmDeleteList => Some(WatchlistAction::DeleteList),
     }
 }
 
@@ -645,10 +636,6 @@ mod tests {
         assert_eq!(
             prompt_action(&EditPrompt::RenameSection(3, "Semis".into())),
             Some(WatchlistAction::RenameSection(3, "Semis".into()))
-        );
-        assert_eq!(
-            prompt_action(&EditPrompt::ConfirmDeleteList),
-            Some(WatchlistAction::DeleteList)
         );
     }
 }

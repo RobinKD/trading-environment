@@ -189,6 +189,19 @@ async fn watchlist_quotes_linking_and_layouts() {
         .unwrap()
         .push_action(WatchlistAction::RemoveItem(xom));
     state.process_watchlist_actions(&mut store, &handle);
+    // Nothing happens before the user confirms: rows and the quote line stay.
+    let asked = state.take_confirmation_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].message, "Remove XOM from Default?");
+    for id in [wl, wl2] {
+        assert_eq!(quoted(&state, id).0, n_symbols);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pump(&mut state, &mut handle, |s| {
+        lines(s) == n_symbols + chart_lines
+    })
+    .await;
+    state.apply_confirmed(&asked[0].action, &mut store, &handle);
     for id in [wl, wl2] {
         assert_eq!(quoted(&state, id).0, n_symbols - 1);
     }
