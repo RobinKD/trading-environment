@@ -411,19 +411,44 @@ impl SessionSchedule {
     /// precedence over the template); empty if there is no session. Cheaper than
     /// [`trading_day`](Self::trading_day) because extended-hours spans are not converted.
     pub fn regular_spans(&self, date: Date) -> Vec<UtcSpan> {
+        self.spans_of(date, true)
+    }
+
+    /// Trading intervals including extended hours of trading date `date` (IB `tradingHours`
+    /// overrides take precedence over the template); empty if there is no session. Cheaper than
+    /// [`trading_day`](Self::trading_day) because regular-hours spans are not converted.
+    pub fn trading_spans(&self, date: Date) -> Vec<UtcSpan> {
+        self.spans_of(date, false)
+    }
+
+    fn spans_of(&self, date: Date, regular: bool) -> Vec<UtcSpan> {
         match self.overrides.get(&date) {
             Some(DayOverride::Closed) => Vec::new(),
-            Some(DayOverride::Hours { regular, .. }) => regular.clone(),
-            None if self.template_trades_on(date) => self
-                .template
-                .regular
-                .iter()
-                .map(|s| UtcSpan {
-                    start: self.local_to_utc(date, s.start),
-                    end: self.local_to_utc(date, s.end),
-                })
-                .filter(|s| s.start < s.end)
-                .collect(),
+            Some(DayOverride::Hours {
+                trading,
+                regular: rth,
+            }) => {
+                if regular {
+                    rth.clone()
+                } else {
+                    trading.clone()
+                }
+            }
+            None if self.template_trades_on(date) => {
+                let spans = if regular {
+                    &self.template.regular
+                } else {
+                    &self.template.trading
+                };
+                spans
+                    .iter()
+                    .map(|s| UtcSpan {
+                        start: self.local_to_utc(date, s.start),
+                        end: self.local_to_utc(date, s.end),
+                    })
+                    .filter(|s| s.start < s.end)
+                    .collect()
+            }
             None => Vec::new(),
         }
     }
@@ -1172,6 +1197,38 @@ mod tests {
     }
 
     #[test]
+    fn trading_spans_use_overrides_and_template() {
+        let mut s = SessionSchedule::us_equities();
+        let th = "20261126:CLOSED;20261127:0400-20261127:1700";
+        let lh = "20261126:CLOSED;20261127:0930-20261127:1300";
+        s.apply_ib_hours(th, lh).unwrap();
+        for d in [23, 26, 27, 28] {
+            let d = date(2026, 11, d);
+            assert_eq!(
+                s.trading_spans(d),
+                s.trading_day(d).map(|t| t.trading).unwrap_or_default(),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            s.trading_spans(date(2026, 11, 27)),
+            vec![UtcSpan {
+                start: utc(2026, 11, 27, 9, 0),
+                end: utc(2026, 11, 27, 22, 0)
+            }]
+        );
+        // CME: Monday's session opens Sunday 17:00 CDT.
+        let cme = SessionSchedule::cme_equity_futures();
+        assert_eq!(
+            cme.trading_spans(date(2026, 6, 15)),
+            vec![UtcSpan {
+                start: utc(2026, 6, 14, 22, 0),
+                end: utc(2026, 6, 15, 21, 0)
+            }]
+        );
+    }
+
+    #[test]
     fn calendar_lookups_on_extreme_dates_do_not_panic() {
         // RTH ending late in the evening: near Date::MAX the local time has no UTC
         // equivalent, which used to overflow the DST-gap walk in `resolve_local`.
@@ -1189,6 +1246,7 @@ mod tests {
         ] {
             for d in [Date::MIN, Date::MAX] {
                 let _ = s.regular_spans(d);
+                let _ = s.trading_spans(d);
                 let _ = s.trading_day(d);
                 let _ = s.day_start_utc(d);
             }
