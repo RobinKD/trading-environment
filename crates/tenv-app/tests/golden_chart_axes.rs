@@ -176,7 +176,7 @@ const EXPECTED: [&str; 9] = [
     "ES 4h n=78 rth=13 meta=139626d346139a2d\n  labels: 2:Day:Wed 25 18:Month:Mar 32:Day:Wed 4 44:Day:Fri 6 56:Day:Tue 10 68:Day:Thu 12\n  crosshair: Fri 13 Mar '26  12:00\n  ticks: 5925.00 5950.00 5975.00 6000.00 6025.00 6050.00 6075.00 6100.00 6125.00\n  volume: 667.6K",
     "SPY 1D n=2660 rth=2660 meta=41401dc7b6a15204\n  labels: 0:Day:9 16:Month:Jul 25:Day:14 39:Month:Aug 48:Day:14 60:Month:Sep 69:Day:12 82:Month:Oct 91:Day:14 105:Month:Nov 114:Day:14 125:Month:Dec 134:Day:12 148:Year:2026 157:Day:14 170:Month:Feb 179:Day:13 190:Month:Mar 199:Day:13\n  crosshair: Fri 13 Mar '26\n  ticks: 570.00 580.00 590.00 600.00 610.00 620.00 630.00 640.00 650.00 660.00\n  volume: 57.86M",
     "SPY 1W n=532 rth=532 meta=ad36ee8ab53465f5\n  labels: 3:Month:Jun 16:Month:Sep 33:Year:2023 42:Month:Mar 55:Month:Jun 64:Month:Aug 85:Year:2024 94:Month:Mar 103:Month:May 116:Month:Aug 125:Month:Oct 138:Year:2025 151:Month:Apr 164:Month:Jul 177:Month:Oct 190:Year:2026\n  crosshair: Mon 9 Mar '26\n  ticks: 550.00 600.00 650.00 700.00 750.00 800.00\n  volume: 296.79M",
-    "SPY 1M n=123 rth=123 meta=4edf066b90935364\n  labels: 0:Year:2016 12:Year:2017 24:Year:2018 36:Year:2019 48:Year:2020 60:Year:2021 72:Year:2022 84:Year:2023 96:Year:2024 108:Year:2025 120:Year:2026\n  crosshair: Mar 2026\n  ticks: 600.00 700.00 800.00 900.00 1000.00\n  volume: 595.37M",
+    "SPY 1M n=123 rth=123 meta=824761599e4c7c42\n  labels: 1:Month:Feb 12:Year:2017 24:Year:2018 36:Year:2019 48:Year:2020 60:Year:2021 72:Year:2022 84:Year:2023 96:Year:2024 108:Year:2025 120:Year:2026\n  crosshair: Mar 2026\n  ticks: 600.00 700.00 800.00 900.00 1000.00\n  volume: 595.37M",
 ];
 
 #[test]
