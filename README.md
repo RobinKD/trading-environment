@@ -212,7 +212,15 @@ link group, watchlist and sort order:
   one (not the open one).
 - Anything that would lose data asks first in a dialog: deleting a layout, opening a layout while
   the current one has unsaved changes (the Layout menu shows "Unsaved changes"), and "Save as"
-  onto the name of another saved layout. Enter confirms, Escape or a click outside cancels.
+  onto the name of another saved layout. The confirm button and Enter respond half a second
+  after the dialog opens; Enter takes the button shown in bold, Escape or a click outside
+  cancels.
+- Unsaved changes are changes to the arrangement and settings: panels, splits, tab order,
+  timeframes, RTH, chart types, link colours, a watchlist panel's list and sort. Changing a
+  chart's symbol (typing, linking, a watchlist click) is not one; the symbols are still saved.
+- Opening a layout over unsaved changes offers "Save, then load" (the default: saves the open
+  layout under its name first, and loads nothing if that fails), "Discard and load" and
+  "Cancel". A session without a name (`--chart`) cannot "Save, then load"; use "Save as" first.
 - The open layout is saved automatically on exit and reopened at the next start. The first start
   opens the built-in layout (watchlist, AAPL 5m, SPY 1D), saved as "Default".
 - `--chart` arguments replace the saved layout for that session; such a session is not saved on
