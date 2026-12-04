@@ -16,16 +16,61 @@ project plan and agreed decisions.
 The SQLite store, watchlist, indicators on charts and the TWS (`ibapi`) backend come in later
 increments.
 
-## Building and testing
+## Development environment
 
-Requires a recent stable Rust toolchain (developed with 1.97).
+The Rust toolchain is pinned in `rust-toolchain.toml` (currently 1.97.0 with rustfmt, clippy,
+rust-src and rust-analyzer). rustup reads that file automatically, and the Nix flake builds its
+toolchain from the same file, so both setups compile with the same compiler. To upgrade, change
+`channel` there and re-run the checks below.
 
-On Linux the window needs the X11/Wayland and OpenGL development libraries:
+### Nix (any Linux distribution, NixOS included)
+
+`flake.nix` provides a development shell for `x86_64-linux` and `aarch64-linux` with the pinned
+Rust toolchain, `pkg-config`, the libraries eframe loads at run time (libGL, libxkbcommon,
+Wayland, libX11/Xcursor/Xrandr/Xi, exported through `LD_LIBRARY_PATH`), plus `cargo-audit`,
+`xvfb-run`, the `sqlite3` CLI and `nixfmt`. All inputs are pinned in `flake.lock`.
+
+```sh
+nix develop          # needs flakes enabled: experimental-features = nix-command flakes
+cargo run --release -p tenv-app -- --mock
+```
+
+With [direnv](https://direnv.net/) (and ideally nix-direnv), run `direnv allow` once in the
+repository; the shell then loads automatically when you `cd` into it (`.envrc` contains
+`use flake`).
+
+Other flake outputs:
+
+| Command | What it does |
+|---|---|
+| `nix run . -- --mock` | Builds and runs the `trading-environment` binary (the library path is baked into the binary, so it also works outside the dev shell) |
+| `nix build` | Builds the binary into `./result/bin/trading-environment`; the build runs `cargo test --workspace` |
+| `nix flake check` | Evaluates the flake and builds the package (including the tests) |
+| `nix fmt` | Formats the Nix files with nixfmt |
+| `nix flake update` | Moves nixpkgs (NixOS 26.11 branch) and rust-overlay to their latest commits |
+
+Headless smoke test (no display needed): `xvfb-run -a cargo run -p tenv-app -- --mock`.
+
+On a non-NixOS distribution the window needs the host's OpenGL driver; if it fails to create a
+GL context from inside `nix develop`, run the app with
+[nixGL](https://github.com/nix-community/nixGL) or use the apt setup below.
+
+Nix only changes how the app is built. The TWS side is unchanged: the API settings in `CLAUDE.md`
+(socket clients enabled, port 7497 paper / 7496 live, 127.0.0.1 trusted) apply as before.
+
+### Debian / Ubuntu without Nix
+
+Install Rust with [rustup](https://rustup.rs/) (it picks up `rust-toolchain.toml`). The window
+needs the X11/Wayland and OpenGL development libraries:
 
 ```sh
 sudo apt install libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
     libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 ```
+
+## Building and testing
+
+The same commands work in `nix develop` and with rustup:
 
 ```sh
 cargo fmt --all

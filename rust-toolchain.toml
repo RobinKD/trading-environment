@@ -1,0 +1,7 @@
+# Rust toolchain for this workspace. Read by rustup (`cargo` picks it up automatically) and by
+# `flake.nix` (via rust-overlay's `fromRustupToolchainFile`), so rustup and Nix users build with
+# the same compiler. Bump the version here (and run the checks in README.md) to upgrade.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]
+profile = "minimal"
