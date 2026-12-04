@@ -82,12 +82,15 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
 }
 
 /// Creates the database file with owner-only permissions (0600 on Unix) if it does not exist,
-/// and tightens the permissions of an existing one. Refuses anything that is not a regular file.
+/// and tightens the permissions of an existing one. Refuses anything that is not a regular file,
+/// including a symbolic link (which would otherwise make us chmod, and SQLite write to, the
+/// link's target).
 pub(crate) fn create_private_file(path: &Path) -> Result<()> {
     let io = |source| StoreError::Io {
         path: path.to_owned(),
         source,
     };
+    let not_regular = || io(std::io::Error::other("not a regular file"));
     let mut opts = fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -95,16 +98,23 @@ pub(crate) fn create_private_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(meta) = fs::metadata(path) {
+    // `symlink_metadata` does not follow links, so a link (even a dangling one) is refused here.
+    if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_file() {
-            return Err(io(std::io::Error::other("not a regular file")));
+            return Err(not_regular());
         }
     }
     let file = opts.open(path).map_err(io)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = file.metadata().map_err(io)?;
+        // Close the race between the check above and `open`: the path must still be a regular
+        // file (not a link) and must be the file we opened.
+        let now = fs::symlink_metadata(path).map_err(io)?;
+        if !now.is_file() || now.dev() != meta.dev() || now.ino() != meta.ino() {
+            return Err(not_regular());
+        }
         if meta.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(io)?;

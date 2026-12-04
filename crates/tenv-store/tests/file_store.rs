@@ -81,6 +81,31 @@ fn loose_permissions_are_tightened() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+/// A symlink planted where the database should be must not be followed: following it would
+/// chmod the link target and let SQLite write the database into (or over) another file of the
+/// user.
+#[cfg(unix)]
+#[test]
+fn symlinked_database_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("symlink");
+    ensure_dir(&tmp.0).unwrap();
+    let target = tmp.0.join("victim");
+    std::fs::write(&target, b"").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let db = tmp.0.join(DB_FILE_NAME);
+    std::os::unix::fs::symlink(&target, &db).unwrap();
+    assert!(matches!(Store::open(&db), Err(StoreError::Io { .. })));
+    let meta = std::fs::metadata(&target).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o644, "target chmodded");
+    assert_eq!(meta.len(), 0, "a database was written into the target");
+    // A dangling link is refused too (following it would create the target).
+    let dangling = tmp.0.join("dangling.db");
+    std::os::unix::fs::symlink(tmp.0.join("nowhere"), &dangling).unwrap();
+    assert!(Store::open(&dangling).is_err());
+    assert!(!tmp.0.join("nowhere").exists());
+}
+
 #[test]
 fn newer_database_is_refused_and_left_alone() {
     let tmp = TempDir::new("newer");

@@ -27,7 +27,7 @@ pub mod watchlist;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 pub use bars::{forming_cutoff, SeriesKey};
 pub use defaults::{default_watchlist, DEFAULT_WATCHLIST_NAME};
@@ -97,7 +97,12 @@ impl Store {
     /// [`paths::ensure_dir`]).
     pub fn open(path: &Path) -> Result<Self> {
         paths::create_private_file(path)?;
-        let conn = Connection::open(path)?;
+        // NOFOLLOW: SQLite itself also refuses a symlink, in case one was swapped in after the
+        // check above.
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         let mut store = Self {
             conn,
             path: Some(path.to_owned()),
