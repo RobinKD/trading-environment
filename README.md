@@ -61,6 +61,18 @@ rendering via llvmpipe otherwise, e.g. with the proprietary NVIDIA driver). To u
 driver, run the app through [nixGL](https://github.com/nix-community/nixGL) or set
 `__EGL_VENDOR_LIBRARY_FILENAMES` yourself; the fallback then stays out of the way.
 
+**NVIDIA with the proprietary driver on a non-NixOS distribution** (the owner's setup): from
+the Nix shell or `nix run` the app renders on the CPU (llvmpipe), which gets slow with many charts.
+For GPU rendering, either wrap the command with nixGL's NVIDIA wrapper (it needs `--impure` to
+detect the installed driver version):
+
+```sh
+nix run --impure github:nix-community/nixGL#nixGLNvidia -- cargo run --release -p tenv-app -- --mock
+```
+
+or build and run outside Nix with rustup and the system packages (see the Debian/Ubuntu section),
+which uses the host's NVIDIA driver directly.
+
 Nix only changes how the app is built. The TWS side is unchanged: the API settings in `CLAUDE.md`
 (socket clients enabled, port 7497 paper / 7496 live, 127.0.0.1 trusted) apply as before.
 

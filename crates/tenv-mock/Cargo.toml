@@ -3,6 +3,7 @@ name = "tenv-mock"
 description = "Deterministic fake market-data backend implementing tenv-core's MarketDataBackend"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]

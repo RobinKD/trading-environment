@@ -3,6 +3,7 @@ name = "tenv-app"
 description = "Trading Environment desktop app (eframe + egui_dock)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
