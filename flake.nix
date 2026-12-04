@@ -84,7 +84,7 @@
           fi
           export LD_LIBRARY_PATH=''${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${lib.makeLibraryPath (runtimeLibsFor pkgs)}
           ${mesaFallbackFor pkgs}
-          exec "$@"
+          exec -- "$@"
         '';
 
       # Only the files cargo needs, so editing README.md or flake.nix does not rebuild the package.
