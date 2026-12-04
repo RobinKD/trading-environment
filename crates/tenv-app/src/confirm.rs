@@ -13,6 +13,11 @@ use tenv_store::{ItemId, WatchlistId};
 
 use crate::panel::PanelId;
 
+/// Seconds after the dialog appears before it accepts a confirmation (button or Enter), so a
+/// click or key press meant for what opened it (the second click of a double-click, a quick
+/// second Enter) cannot land on the confirm button. Cancelling works at once.
+pub const ARM_DELAY: f64 = 0.5;
+
 /// An action carried out only after the user confirms it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
@@ -70,6 +75,9 @@ pub struct Confirm {
     /// The dialog has not been drawn yet. Keys are ignored in its first frame, so the Enter
     /// that submitted a text field (e.g. "Save as") cannot also confirm the dialog it opened.
     fresh: bool,
+    /// Input time when the dialog was first drawn; the confirm answer is accepted from
+    /// [`ARM_DELAY`] later.
+    opened_at: Option<f64>,
     /// Where the dialog's content was drawn last (for tests).
     dialog_rect: Option<egui::Rect>,
 }
@@ -85,6 +93,7 @@ impl Confirm {
         }
         self.pending = Some(c);
         self.fresh = true;
+        self.opened_at = None;
         true
     }
 
@@ -100,22 +109,32 @@ impl Confirm {
     /// The user confirmed: returns the action to carry out (`None` if nothing was pending).
     pub fn confirm(&mut self) -> Option<PendingAction> {
         self.fresh = false;
+        self.opened_at = None;
         self.pending.take().map(|c| c.action)
     }
 
     /// The user cancelled: the action is dropped.
     pub fn cancel(&mut self) {
         self.fresh = false;
+        self.opened_at = None;
         self.pending = None;
     }
 
     /// Draws the pending confirmation as a modal dialog. Enter (a new press, not key repeat) or
     /// the confirm button confirms (Enter on a focused "Cancel" cancels); Escape, "Cancel" or a
-    /// click outside the dialog cancels. Returns the answer given in this frame, if any.
+    /// click outside the dialog cancels. The confirm answer is only accepted [`ARM_DELAY`] after
+    /// the dialog appeared. Returns the answer given in this frame, if any.
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let c = self.pending.as_ref()?;
         // Input of the frame that opened the dialog belongs to whatever opened it.
         let live = !std::mem::take(&mut self.fresh);
+        let now = ctx.input(|i| i.time);
+        let since_open = now - *self.opened_at.get_or_insert(now);
+        let armed = live && since_open >= ARM_DELAY;
+        if !armed {
+            let wait = (ARM_DELAY - since_open).max(0.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique("tenv-confirm")).show(ctx, |ui| {
             ui.set_max_width(380.0);
@@ -124,7 +143,8 @@ impl Confirm {
             ui.label(c.message.as_str());
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(RichText::new(c.confirm_label).strong()).clicked() {
+                let confirm = egui::Button::new(RichText::new(c.confirm_label).strong());
+                if ui.add_enabled(armed, confirm).clicked() {
                     answer = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -135,7 +155,7 @@ impl Confirm {
         });
         self.dialog_rect = Some(modal.inner);
         if live && answer.is_none() {
-            if consume_enter_press(ctx) {
+            if consume_enter_press(ctx) && armed {
                 answer = Some(true);
             } else if modal.should_close() {
                 answer = Some(false);
@@ -219,6 +239,17 @@ mod tests {
         vec![Event::PointerMoved(at), button(true), button(false)]
     }
 
+    /// One empty frame, [`ARM_DELAY`] after the previous one.
+    fn wait(ctx: &egui::Context, c: &mut Confirm) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))),
+            time: Some(ctx.input(|i| i.time) + ARM_DELAY),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| assert_eq!(c.ui(ui.ctx()), None))
+            .drop_without_applying_deltas();
+    }
+
     /// One frame of the dialog with `events`; returns the answer.
     fn frame(ctx: &egui::Context, c: &mut Confirm, events: Vec<Event>) -> Option<Answer> {
         let input = RawInput {
@@ -273,6 +304,7 @@ mod tests {
         assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), None);
         assert!(c.is_pending());
         assert_eq!(frame(&ctx, &mut c, vec![]), None);
+        wait(&ctx, &mut c);
         assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), deleted("Swing"));
         assert!(!c.is_pending());
 
@@ -294,6 +326,7 @@ mod tests {
         // egui measures a new area in its first frame and centres it from the second.
         frame(&ctx, &mut c, vec![]);
         frame(&ctx, &mut c, vec![]);
+        wait(&ctx, &mut c);
         let dialog = c.dialog_rect.expect("dialog shown");
         assert!(
             dialog.center().distance(pos2(400.0, 300.0)) < 20.0,
@@ -340,6 +373,42 @@ mod tests {
         );
         assert!(c.is_pending());
         // A new press confirms.
+        wait(&ctx, &mut c);
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), deleted("Swing"));
+    }
+
+    #[test]
+    fn early_clicks_and_enter_do_not_confirm() {
+        let ctx = egui::Context::default();
+        let mut c = Confirm::default();
+        c.request(delete_layout("Swing"));
+        frame(&ctx, &mut c, vec![]);
+        frame(&ctx, &mut c, vec![]);
+        let dialog = c.dialog_rect.unwrap();
+        c.cancel();
+        frame(&ctx, &mut c, vec![]);
+        let mut hits = 0;
+        for y in (dialog.top() as i32 + 2..dialog.bottom() as i32 - 2).step_by(3) {
+            for x in (dialog.left() as i32 + 2..dialog.right() as i32 - 2).step_by(5) {
+                c.request(delete_layout("Swing"));
+                frame(&ctx, &mut c, vec![]); // opening frame
+                if frame(&ctx, &mut c, click(pos2(x as f32, y as f32))) == deleted("Swing") {
+                    hits += 1;
+                }
+                // A quick second Enter (e.g. a double press in the "Save as" field).
+                if frame(&ctx, &mut c, key(Key::Enter)) == deleted("Swing") {
+                    hits += 1;
+                }
+                c.cancel();
+                frame(&ctx, &mut c, vec![]);
+            }
+        }
+        assert_eq!(hits, 0, "a click or Enter right after opening confirmed");
+
+        // Once armed, both work.
+        c.request(delete_layout("Swing"));
+        frame(&ctx, &mut c, vec![]);
+        wait(&ctx, &mut c);
         assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), deleted("Swing"));
     }
 }
