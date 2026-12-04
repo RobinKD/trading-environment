@@ -100,6 +100,11 @@ use crate::timeframe::Timeframe;
 /// Length of IB real-time bars, the base resolution for [`BarAggregator::push_bar`].
 pub const BASE_BAR_SECONDS: i64 = 5;
 
+/// Maximum number of 5-second slots of provisional ticks a forming bar keeps (one hour). When
+/// ticks arrive without base bars (e.g. the real-time-bar stream stalls), older slots are folded
+/// into the committed part of the bar so memory stays bounded; see [`BarAggregator::push_tick`].
+pub const MAX_PROVISIONAL_SLOTS: usize = 720;
+
 /// A half-open aggregation bucket `[start, end)`: the timestamps that belong to one bar.
 ///
 /// For intraday timeframes `start` is also the bar's stamp. For daily and longer timeframes it is
@@ -933,6 +938,19 @@ impl BarAggregator {
             .entry(slot)
             .and_modify(|b| b.apply_trade(price, size))
             .or_insert_with(|| Bar::from_trade(slot, price, size));
+        // Bound memory: fold the oldest slots into the committed part as if their base bars had
+        // arrived. Base bars for those slots are then ignored (like any base bar not newer than
+        // the last one), so volume is still never double counted.
+        while f.provisional.len() > MAX_PROVISIONAL_SLOTS {
+            let Some((t, oldest)) = f.provisional.pop_first() else {
+                break;
+            };
+            match &mut f.committed {
+                Some(c) => c.merge(&oldest),
+                None => f.committed = Some(oldest),
+            }
+            f.last_base = Some(t);
+        }
         self.rebuild_view();
         BarUpdate {
             closed,
@@ -1310,6 +1328,39 @@ mod tests {
         let u = agg.push_bar(&bar5(t0 + secs(5), 101.0, 102.0, 101.0, 101.5, 4.0));
         let f = u.forming.unwrap();
         assert_eq!((f.close, f.volume), (101.5, 16.0));
+    }
+
+    #[test]
+    fn provisional_ticks_without_base_bars_are_bounded() {
+        // A daily bar fed only ticks, one per 5s slot, for six hours.
+        let mut agg = BarAggregator::new(stocks(), Timeframe::Day1, SessionMode::Extended);
+        let t0 = utc(2026, 6, 16, 13, 30, 0);
+        let n = 6 * 720;
+        for k in 0..n {
+            let price = 100.0 + (k % 50) as f64 * 0.1;
+            agg.push_tick(t0 + secs(5 * k), price, 1.0);
+        }
+        let f = agg.forming.as_ref().unwrap();
+        assert_eq!(f.provisional.len(), MAX_PROVISIONAL_SLOTS);
+        let v = agg.forming().copied().unwrap();
+        // Nothing lost: every tick is in the bar exactly once.
+        assert_eq!(v.volume, n as f64);
+        assert_eq!(v.open, 100.0);
+        assert_eq!(v.low, 100.0);
+        assert!((v.high - 104.9).abs() < 1e-9);
+        // The stamp still comes from the first data (the 04:00 EDT session start).
+        assert_eq!(v.time, utc(2026, 6, 16, 8, 0, 0));
+        // A late base bar for a folded slot is ignored (no double counting) ...
+        let u = agg.push_bar(&bar5(t0, 1.0, 1.0, 1.0, 1.0, 1000.0));
+        assert!(!u.changed);
+        assert_eq!(agg.forming().unwrap().volume, n as f64);
+        // ... while one for a still-provisional slot replaces the provisional ticks of its own
+        // and earlier slots, as usual.
+        let last_slot = t0 + secs(5 * (n - 1));
+        let u = agg.push_bar(&bar5(last_slot, 104.0, 104.0, 104.0, 104.0, 3.0));
+        assert!(u.changed);
+        let expected = (n - MAX_PROVISIONAL_SLOTS as i64) as f64 + 3.0;
+        assert_eq!(agg.forming().unwrap().volume, expected);
     }
 
     #[test]
