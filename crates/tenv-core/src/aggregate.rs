@@ -34,8 +34,11 @@
 //! **Membership** is by trading date ([`SessionSchedule::trading_date`]), in both session modes:
 //!
 //! - **Daily** = one trading date (e.g. CME futures from 17:00 CT of the previous calendar day).
-//! - **Weekly** = the trading dates of one ISO week (Monday–Sunday). CME's Sunday-evening session
-//!   belongs to Monday's trading date and therefore to the week that starts that Monday.
+//! - **Weekly** = the trading dates of one trading week, **Saturday–Friday**
+//!   ([`week_start`]): weekend data belongs to the week of the
+//!   following Monday, so a week with weekend data starts on the weekend. CME's Sunday-evening
+//!   session already belongs to Monday's trading date; CME data after the Friday close (trading
+//!   date Saturday) would also start the next week.
 //! - **Monthly** = the trading dates of one calendar month.
 //!
 //! The bucket runs from the template trading-day start ([`SessionSchedule::day_start_utc`]) of
@@ -61,7 +64,9 @@
 //!
 //! Consequences: a week whose Monday is a holiday without data starts at Tuesday's session; a
 //! week (or month) whose data starts with CME's Sunday-evening session is stamped that Sunday
-//! 17:00 CT; data on a weekend or holiday starts its period at that day's trading-day start; a
+//! 17:00 CT; data on a weekend or holiday starts its period at that day's trading-day start (a
+//! stock or 24x7 week with Saturday data is stamped that Saturday and holds the following
+//! Monday–Friday); a week without weekend data starts at its first weekday session; a
 //! month starting on a Saturday starts at its first trading day's session. A day with no data
 //! never starts a period and a period with no data produces no bar. Stamping is idempotent
 //! (`bar_time(bar_time(t)) == bar_time(t)` for the same timeframe), and a daily bar's stamp lies
@@ -79,7 +84,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::bar::Bar;
 use crate::session::{
-    add_days, is_supported_time, month_first, next_month_first, week_monday, SessionMode,
+    add_days, is_supported_time, month_first, next_month_first, week_start, SessionMode,
     SessionSchedule, UtcSpan,
 };
 use crate::time::{floor_second, floor_to, seconds_of_day};
@@ -365,8 +370,8 @@ fn locate_cached(
         None => {
             let (first, next) = match tf {
                 Timeframe::Week1 => {
-                    let m = week_monday(date);
-                    (m, add_days(m, 7))
+                    let sat = week_start(date);
+                    (sat, add_days(sat, 7))
                 }
                 Timeframe::Month1 => (month_first(date), next_month_first(date)),
                 _ => (date, add_days(date, 1)),
@@ -934,8 +939,10 @@ mod tests {
         assert_eq!(d.start, utc(2026, 6, 14, 22, 0, 0));
         assert_eq!(d.end, utc(2026, 6, 15, 22, 0, 0));
         let w = bucket_for(&s, Timeframe::Week1, SessionMode::Extended, t);
-        assert_eq!(w.start, utc(2026, 6, 14, 22, 0, 0)); // Monday's day start
-        assert_eq!(w.end, utc(2026, 6, 21, 22, 0, 0));
+        // Trading week Saturday 06-13 .. Friday 06-19: Saturday's day start (Friday 17:00 CDT)
+        // to the next Saturday's (Friday 06-19 17:00 CDT).
+        assert_eq!(w.start, utc(2026, 6, 12, 22, 0, 0));
+        assert_eq!(w.end, utc(2026, 6, 19, 22, 0, 0));
         // 2026-06-30 18:00 CDT belongs to July 1 -> July bucket.
         let m = bucket_for(
             &s,
@@ -1502,18 +1509,26 @@ mod tests {
     #[test]
     fn long_buckets_partition_by_trading_date_only() {
         // Presidents' Day week 2026 (EST, UTC-5) with Monday closed: the weekly bucket is still
-        // the whole ISO week of trading dates, Monday 04:00 to next Monday 04:00, in both modes.
+        // the whole trading week (Saturday-Friday) of trading dates, Saturday 02-14 04:00 to
+        // Saturday 02-21 04:00, in both modes; the weekend before the Monday belongs to it.
         let s = stocks_presidents_day();
-        let week = (utc(2026, 2, 16, 9, 0, 0), utc(2026, 2, 23, 9, 0, 0));
+        let week = (utc(2026, 2, 14, 9, 0, 0), utc(2026, 2, 21, 9, 0, 0));
         for t in [
+            utc(2026, 2, 14, 15, 0, 0), // Saturday
+            utc(2026, 2, 15, 15, 0, 0), // Sunday
             utc(2026, 2, 16, 15, 0, 0), // closed Monday
             utc(2026, 2, 17, 9, 0, 0),
             utc(2026, 2, 18, 15, 0, 0),
-            utc(2026, 2, 22, 12, 0, 0), // Sunday
+            utc(2026, 2, 20, 23, 0, 0), // Friday after-hours
         ] {
             assert_eq!(ext(&s, Timeframe::Week1, t), week, "{t}");
             assert_eq!(rth(&s, Timeframe::Week1, t), week, "{t}");
         }
+        // The following weekend starts the next week.
+        assert_eq!(
+            ext(&s, Timeframe::Week1, utc(2026, 2, 22, 12, 0, 0)).0,
+            utc(2026, 2, 21, 9, 0, 0)
+        );
         // Daily RTH buckets cover the whole trading date (pre-market included).
         let eq = SessionSchedule::us_equities();
         let day = (utc(2026, 6, 16, 8, 0, 0), utc(2026, 6, 17, 8, 0, 0));
@@ -1637,10 +1652,11 @@ mod tests {
             ext_stamp(&cme, Timeframe::Week1, utc(2026, 6, 15, 7, 0, 0)),
             sunday_open
         );
-        // The weekly bar ends at the next Sunday 17:00 CDT, where the next week's data starts.
+        // The weekly bucket ends at Friday 17:00 CDT (the start of Saturday's trading date),
+        // right after the Friday close; the next week's data starts Sunday 17:00 CDT.
         assert_eq!(
             ext(&cme, Timeframe::Week1, sunday_open).1,
-            utc(2026, 6, 21, 22, 0, 0)
+            utc(2026, 6, 19, 22, 0, 0)
         );
     }
 
@@ -1701,24 +1717,71 @@ mod tests {
     #[test]
     fn weekend_data_starts_its_period_in_a_24x7_schedule() {
         let s = SessionSchedule::always_open();
-        // A week whose data starts on Saturday 2026-06-20 is stamped Saturday 00:00 UTC.
+        // Weekend data starts the week of the following Monday: data from Saturday 2026-06-20
+        // through Friday 06-26 is one week stamped Saturday 00:00 UTC; Saturday 06-27 starts the
+        // next one.
         let sat = utc(2026, 6, 20, 0, 0, 0);
-        let bars = minute_bars(&[utc(2026, 6, 20, 13, 37, 0), utc(2026, 6, 21, 1, 0, 0)]);
+        let bars = minute_bars(&[
+            utc(2026, 6, 19, 23, 59, 0), // Friday: previous week
+            utc(2026, 6, 20, 13, 37, 0),
+            utc(2026, 6, 21, 1, 0, 0),
+            utc(2026, 6, 22, 12, 0, 0),
+            utc(2026, 6, 26, 23, 59, 0),
+            utc(2026, 6, 27, 0, 0, 0),
+        ]);
         for mode in [SessionMode::Extended, SessionMode::Regular] {
-            assert_eq!(stamps_of(&s, &bars, Timeframe::Week1, mode), [(sat, 2.0)]);
+            assert_eq!(
+                stamps_of(&s, &bars, Timeframe::Week1, mode),
+                [
+                    (utc(2026, 6, 19, 0, 0, 0), 1.0),
+                    (sat, 4.0),
+                    (utc(2026, 6, 27, 0, 0, 0), 1.0)
+                ]
+            );
+            assert_eq!(
+                bucket_for(&s, Timeframe::Week1, mode, utc(2026, 6, 24, 0, 0, 0)),
+                Bucket {
+                    start: sat,
+                    end: utc(2026, 6, 27, 0, 0, 0)
+                }
+            );
         }
+        // Without weekend data the week starts at its first weekday data (Monday 00:00).
+        let weekdays = minute_bars(&[utc(2026, 6, 22, 9, 0, 0), utc(2026, 6, 23, 9, 0, 0)]);
+        assert_eq!(
+            stamps_of(&s, &weekdays, Timeframe::Week1, SessionMode::Extended),
+            [(utc(2026, 6, 22, 0, 0, 0), 2.0)]
+        );
         // November 2026 starts on Sunday: Sunday data stamps the month at November 1 00:00.
         assert_eq!(
             ext_stamp(&s, Timeframe::Month1, utc(2026, 11, 1, 5, 0, 0)),
             utc(2026, 11, 1, 0, 0, 0)
         );
-        // Stocks: weekend data (no session) belongs to that week (ISO week, Monday-Sunday) and
-        // starts it only if it is the week's first data.
+        // Stocks: Saturday data (no session) starts the week of the following Monday, stamped at
+        // Saturday's trading-day start (04:00 EDT); Sunday and Monday data join it.
         let eq = SessionSchedule::us_equities();
-        let bars = minute_bars(&[utc(2026, 6, 20, 15, 0, 0), utc(2026, 6, 21, 15, 0, 0)]);
+        let bars = minute_bars(&[
+            utc(2026, 6, 19, 15, 0, 0), // Friday: previous week (stamped Monday 06-15 04:00)
+            utc(2026, 6, 20, 15, 0, 0),
+            utc(2026, 6, 21, 15, 0, 0),
+            utc(2026, 6, 22, 15, 0, 0),
+        ]);
         assert_eq!(
             stamps_of(&eq, &bars, Timeframe::Week1, SessionMode::Extended),
-            [(utc(2026, 6, 20, 8, 0, 0), 2.0)]
+            [
+                (utc(2026, 6, 19, 8, 0, 0), 1.0),
+                (utc(2026, 6, 20, 8, 0, 0), 3.0)
+            ]
+        );
+        // RTH: Saturday 11:00 has no regular span; the template 09:30 open of that Saturday.
+        assert_eq!(
+            stamps_of(&eq, &bars[1..], Timeframe::Week1, SessionMode::Regular),
+            [(utc(2026, 6, 20, 13, 30, 0), 3.0)]
+        );
+        // The stock week bucket: Saturday 04:00 to the next Saturday 04:00 EDT.
+        assert_eq!(
+            ext(&eq, Timeframe::Week1, utc(2026, 6, 22, 15, 0, 0)),
+            (utc(2026, 6, 20, 8, 0, 0), utc(2026, 6, 27, 8, 0, 0))
         );
     }
 

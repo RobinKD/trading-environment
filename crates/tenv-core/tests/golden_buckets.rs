@@ -19,11 +19,16 @@
 //!   `daily_stamps_of_session_data_are_unchanged` were produced with the previous revision
 //!   (stamp = `bucket_for(..).start`) and show that intraday buckets and the daily stamps of
 //!   bars whose first data is inside a session did not change.
+//! - Saturday–Friday trading weeks (M1 2c follow-up): weekly *buckets* now run from Saturday's
+//!   to the next Saturday's trading-day start (not pinned by digest here). For schedules without
+//!   weekend sessions the weekly and monthly *bars* of in-session data are identical to the
+//!   ISO-week revision: `weekly_and_monthly_bars_of_session_data_are_unchanged` was produced
+//!   with that revision (47bb5d2) and passes unchanged.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use jiff::Timestamp;
-use tenv_core::{bar_time, bucket_for, SessionMode, SessionSchedule, Timeframe};
+use tenv_core::{bar_time, bucket_for, resample, Bar, SessionMode, SessionSchedule, Timeframe};
 
 /// FNV-1a, stable across Rust versions (unlike `DefaultHasher`).
 fn fnv(h: &mut u64, v: i64) {
@@ -237,6 +242,70 @@ fn daily_stamps_of_session_data_are_unchanged() {
             ("24x7", Regular, 0x1bbb01a16bef5d95, 30),
             ("US equities", Extended, 0x89a0e1bdcbef00ec, 21),
             ("US equities", Regular, 0xc974973cebe0671c, 19),
+        ],
+    );
+}
+
+/// Digest of weekly and monthly bars resampled from a series sampled every 20 minutes inside
+/// sessions (trading hours for extended mode, regular hours for regular mode) through 2026, for
+/// every schedule without weekend sessions.
+fn long_bar_digests() -> Vec<Digest> {
+    let (a, b) = (ts("2026-01-01T00:00:00Z"), ts("2027-01-01T00:00:00Z"));
+    let mut out = Vec::new();
+    for s in schedules().into_iter().filter(|s| s.name() != "24x7") {
+        for mode in MODES {
+            let mut bars = Vec::new();
+            let mut t = a;
+            while t < b {
+                let at = Timestamp::from_second(t).unwrap();
+                let keep = if mode.is_regular() {
+                    s.is_regular_hours(at)
+                } else {
+                    s.is_trading(at)
+                };
+                if keep {
+                    let p = 100.0 + (t / 1200 % 17) as f64;
+                    bars.push(Bar::new(at, p, p + 1.0, p - 1.0, p + 0.5, 1.0));
+                }
+                t += 1200;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut n = 0;
+            for tf in [Timeframe::Week1, Timeframe::Month1] {
+                for bar in resample(&bars, Timeframe::Min1, tf, &s, mode).unwrap() {
+                    fnv(&mut h, bar.time.as_second());
+                    for v in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
+                        fnv(&mut h, v.to_bits() as i64);
+                    }
+                    n += 1;
+                }
+            }
+            out.push((s.name().to_owned(), mode, h, n));
+        }
+    }
+    out
+}
+
+#[test]
+fn weekly_and_monthly_bars_of_session_data_are_unchanged() {
+    use SessionMode::{Extended, Regular};
+    check(
+        long_bar_digests(),
+        &[
+            ("US equities", Extended, 0xd53bbc3af23b470d, 66),
+            ("US equities", Regular, 0xd0b42627af0db81f, 65),
+            ("US index", Extended, 0xd0b42627af0db81f, 65),
+            ("US index", Regular, 0xd0b42627af0db81f, 65),
+            ("CME Globex", Extended, 0x0af453ef95b981bc, 66),
+            ("CME Globex", Regular, 0xd0b42627af0db81f, 65),
+            ("CBOT", Extended, 0x0af453ef95b981bc, 66),
+            ("CBOT", Regular, 0x1fc42cf3b210ae8a, 65),
+            ("NYMEX", Extended, 0x0af453ef95b981bc, 66),
+            ("NYMEX", Regular, 0x87f1f165ddac5e4e, 65),
+            ("COMEX", Extended, 0x0af453ef95b981bc, 66),
+            ("COMEX", Regular, 0x20c7b5a0063c5bd3, 65),
+            ("US equities", Extended, 0x288ecab742e65bde, 66),
+            ("US equities", Regular, 0x6a40b7fcc25d8b85, 65),
         ],
     );
 }

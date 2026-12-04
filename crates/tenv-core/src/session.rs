@@ -855,6 +855,16 @@ pub fn week_monday(date: Date) -> Date {
     add_days(date, -i64::from(date.weekday().to_monday_zero_offset()))
 }
 
+/// First day of the trading week containing trading date `date`: the Saturday on or before it.
+///
+/// Trading weeks run Saturday–Friday, so weekend data starts the week of the following Monday
+/// (see [`crate::aggregate`]).
+pub fn week_start(date: Date) -> Date {
+    // Monday = 0 ... Saturday = 5, Sunday = 6  ->  days since Saturday.
+    let since_saturday = (date.weekday().to_monday_zero_offset() + 2) % 7;
+    add_days(date, -i64::from(since_saturday))
+}
+
 /// First day of the month containing `date`.
 pub fn month_first(date: Date) -> Date {
     date.first_of_month()
@@ -1163,6 +1173,12 @@ mod tests {
     #[test]
     fn calendar_helpers() {
         assert_eq!(week_monday(date(2026, 12, 6)), date(2026, 11, 30));
+        // Trading weeks start on Saturday: Sat 2026-12-05 .. Fri 2026-12-11.
+        for d in 5..=11 {
+            assert_eq!(week_start(date(2026, 12, d)), date(2026, 12, 5), "{d}");
+        }
+        assert_eq!(week_start(date(2026, 12, 4)), date(2026, 11, 28));
+        assert_eq!(week_start(date(2026, 12, 12)), date(2026, 12, 12));
         assert_eq!(month_first(date(2026, 12, 6)), date(2026, 12, 1));
         assert_eq!(next_month_first(date(2026, 12, 6)), date(2027, 1, 1));
         assert!(is_weekend(Weekday::Sunday));
