@@ -21,7 +21,9 @@ increments.
 The Rust toolchain is pinned in `rust-toolchain.toml` (currently 1.97.0 with rustfmt, clippy,
 rust-src and rust-analyzer). rustup reads that file automatically, and the Nix flake builds its
 toolchain from the same file, so both setups compile with the same compiler. To upgrade, change
-`channel` there and re-run the checks below.
+`channel` there and re-run the checks below. The minimum supported Rust version (`rust-version` in the
+workspace `Cargo.toml`) is 1.95, the floor of egui 0.38 and egui_dock 0.23; older compilers stop
+with a clear error.
 
 ### Nix (any Linux distribution, NixOS included)
 
