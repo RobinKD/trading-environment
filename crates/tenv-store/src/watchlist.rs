@@ -165,9 +165,9 @@ impl Store {
     pub fn watchlists(&self) -> Result<Vec<WatchlistSummary>> {
         let mut stmt = self
             .conn()
-            .prepare("SELECT id, name FROM watchlists ORDER BY position, id")?;
+            .prepare("SELECT id, name FROM watchlists ORDER BY position, id LIMIT ?1")?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![MAX_WATCHLISTS as i64], |r| {
                 Ok(WatchlistSummary {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -190,12 +190,14 @@ impl Store {
         let Some(name) = name else {
             return Ok(None);
         };
+        // LIMIT: a damaged or edited database may hold more rows than `add_items` allows; every
+        // symbol row becomes a market-data subscription, so never read more than MAX_ITEMS.
         let mut stmt = self.conn().prepare(
             "SELECT id, kind, label, contract FROM watchlist_items
-             WHERE list_id = ?1 ORDER BY position, id",
+             WHERE list_id = ?1 ORDER BY position, id LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![id], |r| {
+            .query_map(params![id, MAX_ITEMS as i64], |r| {
                 Ok((
                     r.get::<_, ItemId>(0)?,
                     r.get::<_, String>(1)?,
@@ -538,6 +540,28 @@ mod tests {
         }
         let w = s.watchlist(l).unwrap().unwrap();
         assert_eq!(labels(&w), ["AAPL"]);
+    }
+
+    #[test]
+    fn reads_are_bounded_even_if_the_database_is_not() {
+        let mut s = store();
+        let l = s.create_watchlist("L").unwrap();
+        s.conn()
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+                 INSERT INTO watchlist_items (list_id, position, kind, label)
+                 SELECT {l}, i, 'section', 'S' || i FROM n;
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+                 INSERT INTO watchlists (name, position) SELECT 'W' || i, i + 1 FROM n;",
+                MAX_ITEMS * 4,
+                MAX_WATCHLISTS * 4,
+            ))
+            .unwrap();
+        let w = s.watchlist(l).unwrap().unwrap();
+        assert_eq!(w.entries.len(), MAX_ITEMS);
+        assert_eq!(labels(&w)[0], "[S0]");
+        assert_eq!(s.watchlists().unwrap().len(), MAX_WATCHLISTS);
+        assert_eq!(s.watchlists().unwrap()[0].id, l);
     }
 
     #[test]
