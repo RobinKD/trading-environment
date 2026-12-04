@@ -197,6 +197,13 @@ impl ContractRef {
             (None, _) => {}
         }
         if let Some(m) = &self.multiplier {
+            // Length first: the multiplier is otherwise only parsed, so a huge string of digits
+            // (from a damaged layout or database) would pass and be echoed in errors.
+            if m.len() > MAX_FIELD_LEN {
+                return Err(ContractError::FieldTooLong {
+                    field: "multiplier",
+                });
+            }
             if self.multiplier_value().is_none() {
                 return Err(ContractError::InvalidMultiplier(m.clone()));
             }
@@ -366,6 +373,15 @@ mod tests {
         ));
         c.symbol = "BRK B".into();
         assert!(c.validate().is_ok());
+        // The multiplier is length-checked too, even when it parses.
+        let mut es = ContractRef::future("ES", "CME", "202612", "50").unwrap();
+        es.multiplier = Some(format!("{}50", "0".repeat(MAX_FIELD_LEN)));
+        assert_eq!(
+            es.validate(),
+            Err(ContractError::FieldTooLong {
+                field: "multiplier"
+            })
+        );
     }
 
     #[test]
