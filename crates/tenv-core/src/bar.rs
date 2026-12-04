@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 /// One OHLCV bar.
 ///
-/// `time` is the UTC timestamp of the bar *open*. For aggregated bars it is the start of the
-/// bucket (see [`crate::aggregate::bucket_for`]); for daily and longer bars it is the start of the
-/// period's first actual trading day (a week opening with a holiday starts on the next session)
-/// as defined by the instrument's
-/// [`SessionSchedule`](crate::SessionSchedule), or its regular-hours open for RTH-only series
+/// `time` is the UTC timestamp of the bar *open*. For aggregated intraday bars it is the start
+/// of the bucket (see [`crate::aggregate::bucket_for`]); for daily and longer bars it is the
+/// start of the session containing the period's first data ([`crate::aggregate::bar_time`]), per
+/// the instrument's [`SessionSchedule`](crate::SessionSchedule): the trading session in extended
+/// mode, the regular-hours session for RTH-only series
 /// ([`SessionMode::Regular`](crate::SessionMode::Regular)).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bar {

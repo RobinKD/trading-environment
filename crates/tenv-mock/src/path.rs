@@ -18,7 +18,7 @@ use std::sync::Arc;
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 use tenv_core::time::floor_second;
-use tenv_core::{bucket_for, resample, Bar, SessionMode, Timeframe};
+use tenv_core::{bar_time, resample, Bar, SessionMode, Timeframe};
 
 use crate::rng::{hash_str, seed_of, Rng};
 use crate::universe::Instrument;
@@ -369,7 +369,8 @@ impl PathGen {
         out
     }
 
-    /// The complete daily bar of trading date `date` (cached), stamped with the day start.
+    /// The complete daily bar of trading date `date` (cached), stamped with [`bar_time`] of its
+    /// first minute (the start of the session containing it).
     pub fn daily_bar(
         &mut self,
         idx: usize,
@@ -393,7 +394,7 @@ impl PathGen {
             }
             acc.map(|mut a| {
                 let mode = SessionMode::from_regular_hours_only(regular_only);
-                a.time = bucket_for(&inst.schedule, Timeframe::Day1, mode, a.time).start;
+                a.time = bar_time(&inst.schedule, Timeframe::Day1, mode, a.time);
                 a
             })
         });

@@ -482,8 +482,9 @@ async fn history_daily_weekly_monthly_and_rth() {
     .await
     .unwrap();
     assert!((24..=25).contains(&monthly.len()), "{}", monthly.len());
-    // Weekly and monthly bars are stamped at their first actual session (a trading day's
-    // start), never on a weekend: e.g. February 2026 starts on Monday the 2nd.
+    // Weekly and monthly bars are stamped at the start of the session containing their first
+    // data (the mock only has data in sessions, so a trading day's start), never on a weekend:
+    // e.g. February 2026 starts on Monday the 2nd.
     for b in weekly.iter().chain(&monthly) {
         let d = sched.trading_date(b.time);
         assert!(sched.has_session(d), "{}", b.time);
@@ -698,6 +699,74 @@ async fn bar_subscription_is_seeded_with_forming_bar() {
             limit: 100
         })
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_bar_subscriptions_are_stamped_at_first_data_session() {
+    // Tuesday 2026-06-16 10:00 EDT. Weekly/monthly forming bars are stamped at the session of
+    // their first data: AAPL Monday 04:00 EDT (RTH 09:30), June 1 likewise; the ES week opens
+    // with CME's Sunday 17:00 CDT (= 18:00 EDT) session.
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let es = ContractRef::continuous_future("ES", "CME");
+    let cases = [
+        (aapl(), Timeframe::Week1, false, utc(2026, 6, 15, 8, 0, 0)),
+        (aapl(), Timeframe::Week1, true, utc(2026, 6, 15, 13, 30, 0)),
+        (aapl(), Timeframe::Month1, false, utc(2026, 6, 1, 8, 0, 0)),
+        (aapl(), Timeframe::Month1, true, utc(2026, 6, 1, 13, 30, 0)),
+        (
+            es.clone(),
+            Timeframe::Week1,
+            false,
+            utc(2026, 6, 14, 22, 0, 0),
+        ),
+        (
+            es.clone(),
+            Timeframe::Week1,
+            true,
+            utc(2026, 6, 15, 13, 30, 0),
+        ),
+        (es, Timeframe::Day1, false, utc(2026, 6, 15, 22, 0, 0)),
+    ];
+    for (contract, timeframe, regular_hours_only, stamp) in cases {
+        let ctx = format!("{} {timeframe} rth={regular_hours_only}", contract.symbol);
+        let id = h.next_request_id();
+        h.send(Command::SubscribeBars {
+            req_id: id,
+            contract: contract.clone(),
+            timeframe,
+            regular_hours_only,
+        })
+        .unwrap();
+        let forming = match expect(
+            &mut h,
+            |e| matches!(e, Event::Bars { req_id, .. } if *req_id == id),
+        )
+        .await
+        {
+            Event::Bars { update, .. } => update.forming.expect("forming bar"),
+            _ => unreachable!(),
+        };
+        assert_eq!(forming.time, stamp, "{ctx}");
+        // History at the same moment ends with the same partial bar.
+        let mut req = hist(
+            contract,
+            timeframe,
+            HistoryRange::EndDuration {
+                end: Some(tuesday_10am()),
+                duration: HistoryDuration::Months(2),
+            },
+        );
+        req.regular_hours_only = regular_hours_only;
+        let bars = history(&mut h, req).await.unwrap();
+        let last = bars.last().unwrap();
+        assert_eq!(
+            (last.time, last.open, last.volume),
+            (forming.time, forming.open, forming.volume),
+            "{ctx}"
+        );
+        h.send(Command::UnsubscribeBars { req_id: id }).unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -20,7 +20,9 @@ pub mod subscription;
 pub mod time;
 pub mod timeframe;
 
-pub use aggregate::{bucket_for, resample, AggregateError, BarAggregator, BarUpdate, Bucket};
+pub use aggregate::{
+    bar_time, bucket_for, resample, AggregateError, BarAggregator, BarUpdate, Bucket,
+};
 pub use backend::{
     spawn_backend, BackendContext, BackendHandle, EventSink, MarketDataBackend, SpawnError, WakeFn,
     DEFAULT_EVENT_CAPACITY,
