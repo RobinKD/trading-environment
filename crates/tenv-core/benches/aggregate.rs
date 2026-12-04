@@ -9,7 +9,7 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
 use tenv_core::{
-    bucket_for, resample, Bar, BarAggregator, SessionMode, SessionSchedule, Timeframe,
+    bar_time, bucket_for, resample, Bar, BarAggregator, SessionMode, SessionSchedule, Timeframe,
 };
 
 fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Timestamp {
@@ -81,6 +81,15 @@ fn bench_session(c: &mut Criterion) {
             b.iter(|| {
                 for &t in &ts {
                     black_box(bucket_for(&cme, tf, SessionMode::Extended, black_box(t)));
+                }
+            })
+        });
+    }
+    for (name, tf) in [("day1", Timeframe::Day1), ("week1", Timeframe::Week1)] {
+        c.bench_function(&format!("bar_time/{name} x1000"), |b| {
+            b.iter(|| {
+                for &t in &ts {
+                    black_box(bar_time(&cme, tf, SessionMode::Extended, black_box(t)));
                 }
             })
         });
@@ -167,6 +176,25 @@ fn bench_resample(c: &mut Criterion) {
             .unwrap()
         })
     });
+    for (name, tf, mode, src) in [
+        ("min1->day1", Timeframe::Day1, SessionMode::Extended, &min1),
+        (
+            "min1->week1",
+            Timeframe::Week1,
+            SessionMode::Extended,
+            &min1,
+        ),
+        (
+            "min1->day1 rth",
+            Timeframe::Day1,
+            SessionMode::Regular,
+            &rth_min1,
+        ),
+    ] {
+        g.bench_function(format!("{name} (100k bars)"), |b| {
+            b.iter(|| resample(black_box(src), Timeframe::Min1, tf, &eq, mode).unwrap())
+        });
+    }
     g.bench_function("day1->week1 (~6.4k bars)", |b| {
         b.iter(|| {
             resample(
