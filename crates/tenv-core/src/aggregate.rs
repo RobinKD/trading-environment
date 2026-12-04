@@ -84,8 +84,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::bar::Bar;
 use crate::session::{
-    add_days, is_supported_time, month_first, next_month_first, week_start, SessionMode,
-    SessionSchedule, UtcSpan,
+    add_days, is_supported_time, month_first, next_month_first, resolve_local, week_start, DayTime,
+    SessionMode, SessionSchedule, UtcSpan,
 };
 use crate::time::{floor_second, floor_to, seconds_of_day};
 use crate::timeframe::Timeframe;
@@ -140,7 +140,7 @@ pub fn bucket_for(
         mode,
         t,
         Want::Bucket,
-        &mut BucketCache::default(),
+        &mut BucketCache::one_shot(),
     )
     .bucket
 }
@@ -166,7 +166,7 @@ pub fn bar_time(
         mode,
         first,
         Want::Stamp,
-        &mut BucketCache::default(),
+        &mut BucketCache::one_shot(),
     )
     .stamp
 }
@@ -210,6 +210,100 @@ fn locate_guarded(
     locate_cached(schedule, tf, mode, t, want, cache)
 }
 
+/// A UTC range over which a time zone has one fixed UTC offset (no transition inside it).
+#[derive(Debug, Clone, Copy)]
+struct OffsetRange {
+    /// The whole range `[from, until)`: every instant in it has `offset`.
+    from: Timestamp,
+    until: Timestamp,
+    /// The part of the range at least [`OffsetRange::MARGIN`] away from both ends, where a local
+    /// time converted with `offset` is guaranteed to be unambiguous.
+    safe_from: Timestamp,
+    safe_until: Timestamp,
+    offset: Offset,
+}
+
+impl OffsetRange {
+    /// More than the largest possible difference between two UTC offsets (jiff bounds offsets to
+    /// ±25:59:59, so two of them differ by less than 52 hours).
+    const MARGIN: SignedDuration = SignedDuration::from_hours(72);
+
+    /// The range between the transitions around `t`.
+    #[cold]
+    fn around(tz: &TimeZone, t: Timestamp) -> Self {
+        // `preceding` is strictly before its argument; a transition exactly at `t` belongs here.
+        let after_t = t.checked_add(SignedDuration::from_nanos(1)).unwrap_or(t);
+        let from = tz
+            .preceding(after_t)
+            .next()
+            .map_or(Timestamp::MIN, |tr| tr.timestamp());
+        let until = tz
+            .following(t)
+            .next()
+            .map_or(Timestamp::MAX, |tr| tr.timestamp());
+        Self {
+            from,
+            until,
+            safe_from: from.checked_add(Self::MARGIN).unwrap_or(Timestamp::MAX),
+            safe_until: until.checked_sub(Self::MARGIN).unwrap_or(Timestamp::MIN),
+            offset: tz.to_offset(t),
+        }
+    }
+
+    fn contains(&self, t: Timestamp) -> bool {
+        self.from <= t && t < self.until
+    }
+}
+
+/// [`SessionSchedule::local_to_utc`] with the fixed offset of the most recent conversion's
+/// transition-free range, skipping the time-zone lookup for most conversions of a series.
+///
+/// Same result as `local_to_utc`: if `local` read with the range's offset gives an instant `c`
+/// at least [`OffsetRange::MARGIN`] inside the range, then `c` has that offset, and any other
+/// instant showing the same local time would have a different offset and lie less than the
+/// margin away from `c`, i.e. still inside the range: a contradiction. So `local` is unambiguous
+/// and [`resolve_local`] returns exactly `c`. Anything else takes the full conversion.
+#[derive(Debug, Clone, Default)]
+enum LocalToUtc {
+    /// Always the full conversion: finding the range costs more than the few conversions of a
+    /// single [`bucket_for`] or [`bar_time`] call save.
+    Uncached,
+    /// No conversion yet.
+    #[default]
+    Empty,
+    Range(OffsetRange),
+}
+
+impl LocalToUtc {
+    /// `tz.to_offset(t)`, from the cached range when it contains `t`.
+    fn offset_at(&self, tz: &TimeZone, t: Timestamp) -> Offset {
+        match self {
+            Self::Range(range) if range.contains(t) => range.offset,
+            _ => tz.to_offset(t),
+        }
+    }
+
+    fn convert(&mut self, schedule: &SessionSchedule, date: Date, at: DayTime) -> Timestamp {
+        if let Self::Uncached = self {
+            return schedule.local_to_utc(date, at);
+        }
+        let local = at.on(date);
+        if let Self::Range(range) = self {
+            if let Ok(c) = range.offset.to_timestamp(local) {
+                if range.safe_from <= c && c < range.safe_until {
+                    return c;
+                }
+            }
+        }
+        let tz = schedule.timezone();
+        let t = resolve_local(tz, local);
+        if !matches!(self, Self::Range(range) if range.contains(t)) {
+            *self = Self::Range(OffsetRange::around(tz, t));
+        }
+        t
+    }
+}
+
 /// Remembers the last two [`SessionSchedule::day_start_utc`] results. Consecutive buckets of a
 /// sorted series share trading days (and a day's end is the next day's start), so
 /// [`resample`] reuses them instead of repeating the local-to-UTC conversions.
@@ -219,13 +313,13 @@ struct DayStartCache {
 }
 
 impl DayStartCache {
-    fn get(&mut self, schedule: &SessionSchedule, date: Date) -> Timestamp {
+    fn get(&mut self, schedule: &SessionSchedule, conv: &mut LocalToUtc, date: Date) -> Timestamp {
         for (d, t) in self.entries.iter().flatten() {
             if *d == date {
                 return *t;
             }
         }
-        let t = schedule.day_start_utc(date);
+        let t = conv.convert(schedule, date, schedule.template().day_start);
         self.entries = [self.entries[1], Some((date, t))];
         t
     }
@@ -244,17 +338,31 @@ impl SpanCache {
     }
 }
 
-/// Memoized calendar lookups for bucket computation: trading-day starts, the regular spans of
-/// the most recent trading date (RTH intraday clipping and RTH stamps) and its trading spans
-/// (extended-hours stamps of daily and longer bars).
+/// Memoized calendar lookups for bucket computation: the current fixed-offset range of the time
+/// zone (local-to-UTC conversions), trading-day starts, the regular spans of the most recent
+/// trading date (RTH intraday clipping and RTH stamps) and its trading spans (extended-hours
+/// stamps of daily and longer bars).
 #[derive(Debug, Clone, Default)]
 struct BucketCache {
+    conv: LocalToUtc,
     days: DayStartCache,
     regular: SpanCache,
     trading: SpanCache,
 }
 
 impl BucketCache {
+    /// A cache for a single lookup (see [`LocalToUtc::Uncached`]).
+    fn one_shot() -> Self {
+        Self {
+            conv: LocalToUtc::Uncached,
+            ..Self::default()
+        }
+    }
+
+    fn day_start(&mut self, schedule: &SessionSchedule, date: Date) -> Timestamp {
+        self.days.get(schedule, &mut self.conv, date)
+    }
+
     fn regular_spans(&mut self, schedule: &SessionSchedule, date: Date) -> &[UtcSpan] {
         self.regular.get(date, || schedule.regular_spans(date))
     }
@@ -280,8 +388,8 @@ impl BucketCache {
             let open = match spans.first() {
                 Some(span) => span.start,
                 None => match schedule.template().regular.first() {
-                    Some(first) => schedule.local_to_utc(date, first.start),
-                    None => self.days.get(schedule, date),
+                    Some(first) => self.conv.convert(schedule, date, first.start),
+                    None => self.day_start(schedule, date),
                 },
             };
             open.min(t)
@@ -294,7 +402,7 @@ impl BucketCache {
                 .find(|s| s.contains(t))
             {
                 Some(span) => span.start,
-                None => self.days.get(schedule, date),
+                None => self.day_start(schedule, date),
             }
         }
     }
@@ -310,13 +418,13 @@ impl BucketCache {
         date: Date,
         t: Timestamp,
     ) -> Timestamp {
-        let day_start = self.days.get(schedule, date);
+        let day_start = self.day_start(schedule, date);
         if !schedule.has_session(date) {
             return day_start;
         }
         let template = schedule.template();
         for span in &template.trading {
-            let end = schedule.local_to_utc(date, span.end);
+            let end = self.conv.convert(schedule, date, span.end);
             if t >= end {
                 continue;
             }
@@ -324,7 +432,7 @@ impl BucketCache {
             let start = if span.start == template.day_start {
                 day_start
             } else {
-                schedule.local_to_utc(date, span.start)
+                self.conv.convert(schedule, date, span.start)
             };
             return if start <= t { start } else { day_start };
         }
@@ -344,13 +452,13 @@ fn locate_cached(
 ) -> Located {
     let tz = schedule.timezone();
     // One time-zone lookup for `t`; the local time follows from the fixed offset.
-    let offset_t = tz.to_offset(t);
+    let offset_t = cache.conv.offset_at(tz, t);
     let local_t = offset_t.to_datetime(t);
     let date = schedule.trading_date_of_local(local_t);
     let (start, end, stamp) = match tf.intraday_seconds() {
         Some(step) => {
-            let mut lo = cache.days.get(schedule, date);
-            let mut hi = cache.days.get(schedule, add_days(date, 1));
+            let mut lo = cache.day_start(schedule, date);
+            let mut hi = cache.day_start(schedule, add_days(date, 1));
             if mode.is_regular() {
                 // Clip to the segment between the regular-session boundaries around `t`.
                 for span in cache.regular_spans(schedule, date) {
@@ -376,8 +484,8 @@ fn locate_cached(
                 Timeframe::Month1 => (month_first(date), next_month_first(date)),
                 _ => (date, add_days(date, 1)),
             };
-            let start = cache.days.get(schedule, first);
-            let end = cache.days.get(schedule, next);
+            let start = cache.day_start(schedule, first);
+            let end = cache.day_start(schedule, next);
             let stamp = match want {
                 Want::Stamp => cache.session_start(schedule, mode, date, t),
                 Want::Bucket => start,
@@ -1423,6 +1531,67 @@ mod tests {
                         }
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_local_to_utc_matches_full_conversion() {
+        // Zones with DST (incl. Lord Howe's 30-minute shift, southern-hemisphere transitions and
+        // a skipped calendar day in Apia), and without.
+        let zones = [
+            "America/New_York",
+            "America/Chicago",
+            "Europe/London",
+            "Australia/Lord_Howe",
+            "Pacific/Apia",
+            "Asia/Tokyo",
+            "UTC",
+        ];
+        // Local times inside DST gaps and folds as well as ordinary ones.
+        let times = [
+            DayTime::new(-1, 17, 0),
+            DayTime::new(0, 0, 0),
+            DayTime::new(0, 1, 30),
+            DayTime::new(0, 2, 0),
+            DayTime::new(0, 2, 15),
+            DayTime::new(0, 2, 30),
+            DayTime::new(0, 3, 0),
+            DayTime::new(0, 9, 30),
+            DayTime::new(0, 23, 59),
+            DayTime::new(1, 0, 0),
+        ];
+        let template = SessionSchedule::always_open().template().clone();
+        for name in zones {
+            let sched = SessionSchedule::new(name, tz(name), template.clone()).unwrap();
+            let mut conv = LocalToUtc::default();
+            // Forward and backward through each day, so the cached range is sometimes the one
+            // after a transition when converting a local time in its gap or fold.
+            let mut check = |date: Date| {
+                for at in times.iter().chain(times.iter().rev()).copied() {
+                    assert_eq!(
+                        conv.convert(&sched, date, at),
+                        sched.local_to_utc(date, at),
+                        "{name} {date} {at:?}"
+                    );
+                }
+            };
+            // Every day of a few years (sorted, as in resampling), then jumps back and forth.
+            let first = Date::new(2010, 1, 1).unwrap();
+            for i in 0..3 * 366 {
+                check(add_days(first, i));
+            }
+            for i in 0..400 {
+                check(add_days(first, (i * 7919) % 6000 - 1000));
+            }
+            // Extremes of jiff's range.
+            for d in [
+                Date::MIN,
+                add_days(Date::MIN, 3),
+                Date::MAX,
+                add_days(Date::MAX, -3),
+            ] {
+                check(d);
             }
         }
     }

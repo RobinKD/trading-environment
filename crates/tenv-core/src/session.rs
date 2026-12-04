@@ -140,6 +140,11 @@ impl DayTime {
         Time::new(h, m, 0, 0).ok()
     }
 
+    /// The local wall-clock date and time of this point for trading date `date`.
+    pub fn on(self, date: Date) -> DateTime {
+        add_days(date, i64::from(self.day_offset)).to_datetime(self.time)
+    }
+
     /// Seconds relative to midnight of the trading date (used for ordering checks).
     fn offset_seconds(self) -> i64 {
         i64::from(self.day_offset) * SECS_PER_DAY + seconds_of_day(self.time)
@@ -313,8 +318,7 @@ impl SessionSchedule {
 
     /// Converts a local [`DayTime`] relative to `date` to UTC (DST-safe, see [`resolve_local`]).
     pub fn local_to_utc(&self, date: Date, at: DayTime) -> Timestamp {
-        let day = add_days(date, i64::from(at.day_offset));
-        resolve_local(&self.timezone, day.to_datetime(at.time))
+        resolve_local(&self.timezone, at.on(date))
     }
 
     /// Start of trading date `date` according to the template (ignores overrides, so it is a
