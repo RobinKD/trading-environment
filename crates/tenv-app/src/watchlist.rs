@@ -170,48 +170,41 @@ fn sort_key(row: &SymbolRow, column: Column) -> Option<f64> {
 
 /// Indices of `rows` in display order. Manual: all rows (sections included) in stored order.
 /// Sorted: symbol rows only, missing values last in either direction, ties in stored order.
+///
+/// Runs every frame, so each row's sort key is computed once (not once per comparison: the
+/// symbol column would otherwise build and upper-case two names per comparison).
 pub fn display_order(rows: &[Row], sort: SortState) -> Vec<usize> {
     let SortState::By { column, descending } = sort else {
         return (0..rows.len()).collect();
     };
-    let mut idx: Vec<usize> = rows
+    let directed = |o: Ordering| if descending { o.reverse() } else { o };
+    let symbols = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.symbol().is_some())
-        .map(|(i, _)| i)
-        .collect();
-    let cmp = |a: &usize, b: &usize| -> Ordering {
-        let (Some(ra), Some(rb)) = (rows[*a].symbol(), rows[*b].symbol()) else {
-            return Ordering::Equal;
-        };
-        let ord = if column == Column::Symbol {
-            let na = ra.contract.display_name();
-            let nb = rb.contract.display_name();
-            let o = na.to_ascii_uppercase().cmp(&nb.to_ascii_uppercase());
-            if descending {
-                o.reverse()
-            } else {
-                o
-            }
-        } else {
-            match (sort_key(ra, column), sort_key(rb, column)) {
-                (Some(x), Some(y)) => {
-                    let o = x.total_cmp(&y);
-                    if descending {
-                        o.reverse()
-                    } else {
-                        o
-                    }
-                }
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            }
+        .filter_map(|(i, r)| r.symbol().map(|s| (i, s)));
+    if column == Column::Symbol {
+        let mut keyed: Vec<(String, usize)> = symbols
+            .map(|(i, s)| {
+                let mut name = s.contract.display_name();
+                name.make_ascii_uppercase();
+                (name, i)
+            })
+            .collect();
+        keyed.sort_by(|(na, a), (nb, b)| directed(na.cmp(nb)).then(a.cmp(b)));
+        return keyed.into_iter().map(|(_, i)| i).collect();
+    }
+    let mut keyed: Vec<(Option<f64>, usize)> =
+        symbols.map(|(i, s)| (sort_key(s, column), i)).collect();
+    keyed.sort_by(|(ka, a), (kb, b)| {
+        let ord = match (ka, kb) {
+            (Some(x), Some(y)) => directed(x.total_cmp(y)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
         };
         ord.then(a.cmp(b))
-    };
-    idx.sort_by(cmp);
-    idx
+    });
+    keyed.into_iter().map(|(_, i)| i).collect()
 }
 
 /// A watchlist panel.
@@ -787,6 +780,94 @@ mod tests {
             names(display_order(p.rows(), by(Column::Volume, true))),
             ["NVDA", "MSFT", "AAPL"]
         );
+    }
+
+    /// The original comparator (keys computed per comparison), kept as the reference for
+    /// [`display_order`].
+    fn reference_order(rows: &[Row], column: Column, descending: bool) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..rows.len())
+            .filter(|i| rows[*i].symbol().is_some())
+            .collect();
+        idx.sort_by(|a, b| {
+            let (Some(ra), Some(rb)) = (rows[*a].symbol(), rows[*b].symbol()) else {
+                return Ordering::Equal;
+            };
+            let dir = |o: Ordering| if descending { o.reverse() } else { o };
+            let ord = if column == Column::Symbol {
+                let na = ra.contract.display_name().to_ascii_uppercase();
+                let nb = rb.contract.display_name().to_ascii_uppercase();
+                dir(na.cmp(&nb))
+            } else {
+                match (sort_key(ra, column), sort_key(rb, column)) {
+                    (Some(x), Some(y)) => dir(x.total_cmp(&y)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+            };
+            ord.then(a.cmp(b))
+        });
+        idx
+    }
+
+    #[test]
+    fn display_order_matches_reference_on_random_rows() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let names = ["aapl", "AAPL", "msft", "Es", "ES", "nvda", "spy"];
+        for _ in 0..200 {
+            let n = next(40) as usize;
+            let value = |next: &mut dyn FnMut(u64) -> u64| match next(6) {
+                0 => None,
+                1 => Some(f64::NAN),
+                2 => Some(100.0),
+                _ => Some(next(1000) as f64 / 7.0),
+            };
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let kind = if next(5) == 0 {
+                        RowKind::Section(format!("S{i}"))
+                    } else {
+                        let sym = names[next(names.len() as u64) as usize];
+                        let contract = if next(3) == 0 {
+                            ContractRef::continuous_future(sym, "CME")
+                        } else {
+                            stock(sym)
+                        };
+                        RowKind::Symbol(Box::new(SymbolRow {
+                            contract,
+                            quote: Quote {
+                                last: value(&mut next),
+                                prev_close: value(&mut next),
+                                volume: value(&mut next),
+                                ..Quote::default()
+                            },
+                            req: None,
+                            market_data_type: None,
+                            error: None,
+                        }))
+                    };
+                    Row {
+                        item: i as ItemId,
+                        kind,
+                    }
+                })
+                .collect();
+            for column in Column::ALL {
+                for descending in [false, true] {
+                    assert_eq!(
+                        display_order(&rows, SortState::By { column, descending }),
+                        reference_order(&rows, column, descending),
+                        "{column:?} descending={descending}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
