@@ -434,6 +434,82 @@ pub fn capture(state: &AppState, dock: &DockState<PanelId>) -> Option<Layout> {
     Some(Layout { dock: tree, panels })
 }
 
+/// Split fractions closer than this count as unchanged (egui_dock may nudge a fraction by
+/// rounding while laying out; a deliberate drag moves it much further).
+const FRACTION_TOLERANCE: f32 = 0.01;
+
+/// Whether `current` differs from `baseline` (the layout as last saved or loaded, captured with
+/// the same panel ids) in a way worth saving. Ignored: which tab of a leaf is active, split
+/// moves below [`FRACTION_TOLERANCE`], chart descriptions, and a chart symbol that only got
+/// resolved to its contract since (`"AAPL"` pending -> the AAPL contract).
+pub fn has_changes(baseline: &Layout, current: &Layout) -> bool {
+    !same_tree(&baseline.dock, &current.dock)
+        || baseline.panels.len() != current.panels.len()
+        || baseline
+            .panels
+            .iter()
+            .zip(&current.panels)
+            .any(|(a, b)| !same_panel(a, b))
+}
+
+fn same_tree(a: &DockNode, b: &DockNode) -> bool {
+    match (a, b) {
+        (DockNode::Leaf { tabs: ta, .. }, DockNode::Leaf { tabs: tb, .. }) => ta == tb,
+        (
+            DockNode::Split {
+                dir: da,
+                fraction: fa,
+                first: a1,
+                second: a2,
+            },
+            DockNode::Split {
+                dir: db,
+                fraction: fb,
+                first: b1,
+                second: b2,
+            },
+        ) => {
+            da == db
+                && (fa - fb).abs() <= FRACTION_TOLERANCE
+                && same_tree(a1, b1)
+                && same_tree(a2, b2)
+        }
+        _ => false,
+    }
+}
+
+fn same_panel(a: &PanelLayout, b: &PanelLayout) -> bool {
+    match (a, b) {
+        (PanelLayout::Chart(a), PanelLayout::Chart(b)) => {
+            a.id == b.id
+                && a.timeframe == b.timeframe
+                && a.rth_only == b.rth_only
+                && a.chart_type == b.chart_type
+                && a.link == b.link
+                && same_symbol(a, b)
+        }
+        (PanelLayout::Watchlist(a), PanelLayout::Watchlist(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Same contract, or the baseline's pending symbol text resolved to the current contract.
+fn same_symbol(baseline: &ChartLayout, current: &ChartLayout) -> bool {
+    match (&baseline.contract, &current.contract) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => baseline.symbol == current.symbol,
+        (None, Some(c)) => baseline.symbol.as_deref().is_some_and(|s| {
+            let s = s.trim();
+            s.eq_ignore_ascii_case(&c.symbol)
+                || s.eq_ignore_ascii_case(&c.display_name())
+                || c.local_symbol
+                    .as_deref()
+                    .is_some_and(|l| s.eq_ignore_ascii_case(l))
+        }),
+        (Some(_), None) => false,
+    }
+}
+
 /// Creates the panels of a [validated](Layout::validated) layout in `state` (with fresh ids)
 /// and returns the dock. Panels subscribe when the backend is (or gets) connected.
 pub fn restore(
@@ -671,6 +747,108 @@ mod tests {
             chart_type: ChartKind::Candles,
             link: LinkGroup::Red,
         }))
+    }
+
+    #[test]
+    fn layout_changes_are_detected() {
+        let base = Layout {
+            dock: split(SplitDir::Horizontal, 0.3, leaf(&[1, 2]), leaf(&[3])),
+            panels: vec![
+                chart(1),
+                chart(2),
+                PanelLayout::Watchlist(WatchlistLayout {
+                    id: 3,
+                    list: Some(1),
+                    link: LinkGroup::Red,
+                    sort: SortState::Manual,
+                }),
+            ],
+        };
+        assert!(!has_changes(&base, &base.clone()));
+
+        // Not changes: active tab, a split nudged by rounding, descriptions.
+        let mut same = base.clone();
+        same.dock = split(
+            SplitDir::Horizontal,
+            0.305,
+            DockNode::Leaf {
+                tabs: vec![1, 2],
+                active: 1,
+            },
+            leaf(&[3]),
+        );
+        if let PanelLayout::Chart(c) = &mut same.panels[0] {
+            c.description = "APPLE INC".into();
+        }
+        assert!(!has_changes(&base, &same));
+
+        // A pending symbol resolved to its contract is not a change; another contract is.
+        let mut pending = base.clone();
+        if let PanelLayout::Chart(c) = &mut pending.panels[1] {
+            c.contract = None;
+            c.symbol = Some("aapl".into());
+        }
+        assert!(!has_changes(&pending, &base));
+        assert!(has_changes(&base, &pending), "a contract replaced by text");
+        let mut msft = base.clone();
+        if let PanelLayout::Chart(c) = &mut msft.panels[1] {
+            c.contract = Some(ContractRef::stock("MSFT", "NASDAQ"));
+        }
+        assert!(has_changes(&pending, &msft));
+
+        let edits: Vec<fn(&mut Layout)> = vec![
+            |l| {
+                l.dock = split(SplitDir::Horizontal, 0.5, leaf(&[1, 2]), leaf(&[3]));
+            },
+            |l| {
+                l.dock = split(SplitDir::Vertical, 0.3, leaf(&[1, 2]), leaf(&[3]));
+            },
+            |l| {
+                l.dock = split(SplitDir::Horizontal, 0.3, leaf(&[2, 1]), leaf(&[3]));
+            },
+            |l| {
+                l.dock = split(SplitDir::Horizontal, 0.3, leaf(&[1]), leaf(&[3]));
+                l.panels.remove(1);
+            },
+            |l| {
+                if let PanelLayout::Chart(c) = &mut l.panels[0] {
+                    c.timeframe = Timeframe::Hour1;
+                }
+            },
+            |l| {
+                if let PanelLayout::Chart(c) = &mut l.panels[0] {
+                    c.rth_only = true;
+                }
+            },
+            |l| {
+                if let PanelLayout::Chart(c) = &mut l.panels[0] {
+                    c.chart_type = ChartKind::Line;
+                }
+            },
+            |l| {
+                if let PanelLayout::Chart(c) = &mut l.panels[0] {
+                    c.link = LinkGroup::None;
+                }
+            },
+            |l| {
+                if let PanelLayout::Watchlist(w) = &mut l.panels[2] {
+                    w.list = Some(2);
+                }
+            },
+            |l| {
+                if let PanelLayout::Watchlist(w) = &mut l.panels[2] {
+                    w.sort = SortState::By {
+                        column: crate::watchlist::Column::Last,
+                        descending: false,
+                    };
+                }
+            },
+        ];
+        for (k, edit) in edits.iter().enumerate() {
+            let mut changed = base.clone();
+            edit(&mut changed);
+            assert!(has_changes(&base, &changed), "edit {k}");
+        }
     }
 
     #[test]
