@@ -1029,3 +1029,85 @@ async fn rth_bar_subscription_is_aligned_to_regular_open() {
     assert_eq!(last.open, forming[0].open);
     assert_eq!(last.volume, forming[0].volume);
 }
+
+/// FNV-1a over the stamps and OHLCV of `bars`, stable across Rust versions.
+fn bars_digest(bars: &[Bar]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut put = |v: u64| {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for b in bars {
+        put(b.time.as_second() as u64);
+        for v in [b.open, b.high, b.low, b.close, b.volume] {
+            put(v.to_bits());
+        }
+    }
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_bar_history_is_unchanged() {
+    // Golden digests of mock daily, weekly and monthly history (default seed and config) for a
+    // stock, a CME continuous future (Sunday-evening sessions) and an index, in both session
+    // modes, ending Tuesday 2026-06-16 10:00 EDT with the forming bar. Produced by the approved
+    // M1 2c revision (data-driven stamps); must only change on purpose.
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let contracts = [
+        aapl(),
+        ContractRef::continuous_future("ES", "CME"),
+        ContractRef::index("SPX", "CBOE"),
+    ];
+    let frames = [
+        (Timeframe::Day1, HistoryDuration::Months(6)),
+        (Timeframe::Week1, HistoryDuration::Years(2)),
+        (Timeframe::Month1, HistoryDuration::Years(5)),
+    ];
+    let mut got = Vec::new();
+    for contract in &contracts {
+        for (tf, duration) in frames {
+            for rth in [false, true] {
+                let mut req = hist(
+                    contract.clone(),
+                    tf,
+                    HistoryRange::EndDuration {
+                        end: None,
+                        duration,
+                    },
+                );
+                req.regular_hours_only = rth;
+                let bars = history(&mut h, req).await.unwrap();
+                got.push(format!(
+                    "{} {tf} rth={rth} n={} {:#018x}",
+                    contract.symbol,
+                    bars.len(),
+                    bars_digest(&bars)
+                ));
+            }
+        }
+    }
+    let expected = [
+        "AAPL 1D rth=false n=131 0xd87bf2ada66a8b5b",
+        "AAPL 1D rth=true n=131 0xf85268d1d1259003",
+        "AAPL 1W rth=false n=105 0x7c1a492731e9f56e",
+        "AAPL 1W rth=true n=105 0x3d0dae8648577f90",
+        "AAPL 1M rth=false n=61 0xb69c95ba886f6fd3",
+        "AAPL 1M rth=true n=61 0x6e16f7f55db75cdb",
+        "ES 1D rth=false n=131 0x8aae0dab2695c584",
+        "ES 1D rth=true n=131 0xac5df0445b7450a2",
+        "ES 1W rth=false n=105 0x49b8aa7257df23e6",
+        "ES 1W rth=true n=105 0x727b9205daeb2bf5",
+        "ES 1M rth=false n=61 0x67db4bde7cdeea77",
+        "ES 1M rth=true n=61 0x873bc3fe7bf50cdd",
+        "SPX 1D rth=false n=132 0x06340f7bbb13c649",
+        "SPX 1D rth=true n=132 0x06340f7bbb13c649",
+        "SPX 1W rth=false n=105 0x42b9cd54b8a964c7",
+        "SPX 1W rth=true n=105 0x42b9cd54b8a964c7",
+        "SPX 1M rth=false n=61 0xf4c57d066c1dcf7e",
+        "SPX 1M rth=true n=61 0xf4c57d066c1dcf7e",
+    ];
+    assert_eq!(got, expected, "{got:#?}");
+}
