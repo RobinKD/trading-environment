@@ -247,7 +247,34 @@ impl eframe::App for TradingApp {
         if add {
             self.new_chart();
         }
+        ui.ctx().output_mut(drop_unsafe_open_urls);
     }
+}
+
+/// Whether `url` may be handed to the system browser: only absolute `http`/`https` URLs without
+/// whitespace or control characters. Anything else (`file:`, `javascript:`, custom URL handlers,
+/// bare paths) could open local files or launch other programs through `xdg-open`.
+pub fn is_openable_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let scheme_ok = lower.starts_with("http://") || lower.starts_with("https://");
+    let rest_ok = !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    scheme_ok && rest_ok && url.len() > "https://".len()
+}
+
+/// Removes `OpenUrl` commands for URLs that are not [openable](is_openable_url), whatever
+/// widget (a hyperlink in news text, a markdown link, ...) emitted them. Runs at the end of each
+/// frame, before eframe acts on the output.
+pub fn drop_unsafe_open_urls(output: &mut egui::PlatformOutput) {
+    output.commands.retain(|c| match c {
+        egui::OutputCommand::OpenUrl(o) => {
+            let ok = is_openable_url(&o.url);
+            if !ok {
+                tracing::warn!("refused to open a non-http(s) link");
+            }
+            ok
+        }
+        _ => true,
+    });
 }
 
 #[cfg(test)]
@@ -263,6 +290,51 @@ mod tests {
             tabs.sort_unstable();
             assert_eq!(tabs, ids);
         }
+    }
+
+    #[test]
+    fn only_http_links_are_opened() {
+        for ok in [
+            "https://www.interactivebrokers.com/",
+            "http://example.com/a?b=c",
+            "HTTPS://EXAMPLE.COM",
+        ] {
+            assert!(is_openable_url(ok), "{ok}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "/home/user/.bashrc",
+            "javascript:alert(1)",
+            "smb://host/share",
+            "ftp://example.com",
+            "https://",
+            "https://example.com/\nfile:///x",
+            "https://exa mple.com",
+            "",
+            "httpsx://example.com",
+        ] {
+            assert!(!is_openable_url(bad), "{bad:?}");
+        }
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for url in ["file:///etc/passwd", "https://example.com", "x-scheme:run"] {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            ui.ctx().copy_text("kept".into());
+            ui.ctx().output_mut(drop_unsafe_open_urls);
+        });
+        let commands = std::mem::take(&mut out.platform_output.commands);
+        // No renderer: discard texture uploads.
+        out.drop_without_applying_deltas();
+        let urls: Vec<&str> = commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(o) => Some(o.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, ["https://example.com"]);
+        assert_eq!(commands.len(), 2, "other commands kept");
     }
 
     #[test]
