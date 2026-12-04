@@ -184,10 +184,10 @@ consumer staples, crypto-related stocks and continuous futures, in sections).
 |---|---|
 | Open in a chart | Click a row (see symbol linking below) |
 | Add a symbol | Type in "Add symbol" (autocomplete), click a result or press Enter |
-| Remove a symbol or section | Right-click the row, "Remove"; or select it and press Delete |
+| Remove a symbol or section | Right-click the row, "Remove"; or select it and press Delete. A dialog asks for confirmation (Enter confirms, Escape cancels) |
 | Reorder | Right-click, "Move up" / "Move down" (manual order only) |
 | Sort | Click a column header: ascending, descending, back to the list order. Sorted views hide the sections |
-| Lists | Pick a list in the selector; the "..." menu creates, renames and deletes lists and adds sections |
+| Lists | Pick a list in the selector; the "..." menu creates, renames and deletes lists (after confirmation) and adds sections |
 | More watchlists | "+ Watchlist" in the menu bar (several panels may show the same list) |
 
 ### Symbol linking
@@ -208,7 +208,11 @@ The "Layout" menu saves the arrangement of panels with each panel's symbol, time
 link group, watchlist and sort order:
 
 - "Save layout" saves the open layout under its name; "Save as" stores it under a new name.
-- Click a saved layout to open it; "x" deletes one (not the open one).
+- Click a saved layout to open it (also the open one, to revert to its saved state); "x" deletes
+  one (not the open one).
+- Anything that would lose data asks first in a dialog: deleting a layout, opening a layout while
+  the current one has unsaved changes (the Layout menu shows "Unsaved changes"), and "Save as"
+  onto the name of another saved layout. Enter confirms, Escape or a click outside cancels.
 - The open layout is saved automatically on exit and reopened at the next start. The first start
   opens the built-in layout (watchlist, AAPL 5m, SPY 1D), saved as "Default".
 - `--chart` arguments replace the saved layout for that session; such a session is not saved on
