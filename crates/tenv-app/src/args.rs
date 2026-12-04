@@ -1,6 +1,7 @@
 //! Command-line arguments.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Parser;
@@ -31,6 +32,11 @@ pub struct Args {
     /// `SPY:1D:line`). Repeat for several charts. Default: `AAPL:5m` and `SPY:1D`.
     #[arg(long = "chart", value_name = "SYMBOL[:TF[:TYPE]]")]
     pub charts: Vec<ChartSpec>,
+
+    /// Directory for the database (watchlists, layouts, settings, bar cache). Default:
+    /// `$XDG_DATA_HOME/trading-environment`, else `~/.local/share/trading-environment`.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
 }
 
 /// A chart requested on the command line.
@@ -162,5 +168,8 @@ mod tests {
         assert_eq!(a.charts.len(), 2);
         assert!(Args::try_parse_from(["trading-environment", "--seed", "7"]).is_err());
         assert!(Args::try_parse_from(["trading-environment", "--chart", "AAPL:9x"]).is_err());
+        assert_eq!(a.data_dir, None);
+        let a = Args::try_parse_from(["trading-environment", "--data-dir", "/tmp/x y"]).unwrap();
+        assert_eq!(a.data_dir, Some(PathBuf::from("/tmp/x y")));
     }
 }

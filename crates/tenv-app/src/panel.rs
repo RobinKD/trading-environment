@@ -11,6 +11,7 @@ use tenv_core::{
     HistoryRequest, MarketDataType, RequestId, SecType, SessionSchedule, Timeframe,
 };
 
+use crate::linking::LinkGroup;
 use crate::sink::CommandSink;
 
 /// Identifies a panel inside the app (also the dock tab).
@@ -84,6 +85,9 @@ pub struct SymbolSearch {
     /// Load the best match as soon as the results of `request` arrive (Enter pressed or
     /// symbol given on the command line).
     resolve: bool,
+    /// The pending resolution was asked for by the user (and so is passed on to linked panels),
+    /// not by start-up or a restored layout.
+    by_user: bool,
 }
 
 /// Status line of a panel.
@@ -113,6 +117,9 @@ pub struct ChartPanel {
     pub(crate) search: SymbolSearch,
     market_data_type: Option<MarketDataType>,
     status: PanelStatus,
+    link: LinkGroup,
+    /// A symbol the user chose, waiting to be passed on to the panel's link group.
+    symbol_change: Option<(ContractRef, String)>,
 }
 
 impl ChartPanel {
@@ -133,6 +140,8 @@ impl ChartPanel {
             search: SymbolSearch::default(),
             market_data_type: None,
             status: PanelStatus::Idle,
+            link: LinkGroup::None,
+            symbol_change: None,
         }
     }
 
@@ -172,6 +181,25 @@ impl ChartPanel {
         &self.status
     }
 
+    pub fn link(&self) -> LinkGroup {
+        self.link
+    }
+
+    pub fn set_link(&mut self, link: LinkGroup) {
+        self.link = link;
+    }
+
+    /// The symbol waiting to be resolved once connected, if any.
+    pub fn pending_symbol(&self) -> Option<&str> {
+        self.pending_symbol.as_deref()
+    }
+
+    /// Takes the symbol the user last chose (search, autocomplete), to pass it on to the
+    /// panel's link group.
+    pub fn take_symbol_change(&mut self) -> Option<(ContractRef, String)> {
+        self.symbol_change.take()
+    }
+
     /// Tab title.
     pub fn title(&self) -> String {
         match &self.contract {
@@ -191,6 +219,15 @@ impl ChartPanel {
         self.search.text = symbol.trim().to_owned();
     }
 
+    /// Sets the contract without requesting anything (restoring a layout); it loads on
+    /// [`Self::on_connected`].
+    pub fn restore_contract(&mut self, contract: ContractRef, description: &str) {
+        self.search.text = contract.display_name();
+        self.description = description.to_owned();
+        self.contract = Some(contract);
+        self.pending_symbol = None;
+    }
+
     pub fn set_chart_type(&mut self, t: ChartType) {
         self.chart.set_chart_type(t);
     }
@@ -199,7 +236,7 @@ impl ChartPanel {
     /// (subscriptions do not survive a reconnect).
     pub fn on_connected(&mut self, sink: &dyn CommandSink) {
         if let Some(s) = self.pending_symbol.take() {
-            self.request_symbol(&s, sink);
+            self.resolve_symbol(&s, sink, false);
         } else if self.contract.is_some() {
             self.reload(sink);
         }
@@ -215,14 +252,19 @@ impl ChartPanel {
     }
 
     /// Looks `text` up and loads the best match when the results arrive (Enter in the symbol
-    /// field).
+    /// field). The result is passed on to the panel's link group.
     pub fn request_symbol(&mut self, text: &str, sink: &dyn CommandSink) {
+        self.resolve_symbol(text, sink, true);
+    }
+
+    fn resolve_symbol(&mut self, text: &str, sink: &dyn CommandSink, by_user: bool) {
         let text: String = text.trim().chars().take(MAX_SYMBOL_INPUT).collect();
         if text.is_empty() {
             return;
         }
         self.search.text = text.clone();
         self.search.resolve = true;
+        self.search.by_user = by_user;
         self.search.open = false;
         let req = sink.next_id();
         self.search.request = Some(req);
@@ -256,7 +298,19 @@ impl ChartPanel {
         });
     }
 
-    /// Shows `contract` (from search or another panel).
+    /// Shows `contract` chosen by the user here (autocomplete); it is passed on to the panel's
+    /// link group.
+    pub fn load_by_user(
+        &mut self,
+        contract: ContractRef,
+        description: &str,
+        sink: &dyn CommandSink,
+    ) {
+        self.symbol_change = Some((contract.clone(), description.to_owned()));
+        self.load(contract, description, sink);
+    }
+
+    /// Shows `contract` (from another panel, a link group or start-up). Not passed on.
     pub fn load(&mut self, contract: ContractRef, description: &str, sink: &dyn CommandSink) {
         self.search.text = contract.display_name();
         self.search.open = false;
@@ -271,6 +325,11 @@ impl ChartPanel {
             self.timeframe = tf;
             self.reload(sink);
         }
+    }
+
+    /// Sets the RTH flag without reloading (restoring a layout before loading).
+    pub fn set_rth_only_quiet(&mut self, rth_only: bool) {
+        self.rth_only = rth_only;
     }
 
     pub fn set_rth_only(&mut self, rth_only: bool, sink: &dyn CommandSink) {
@@ -372,7 +431,11 @@ impl ChartPanel {
                     match best_match(&results, &self.search.text) {
                         Some(best) => {
                             let (c, d) = (best.contract.clone(), best.description.clone());
-                            self.load(c, &d, sink);
+                            if self.search.by_user {
+                                self.load_by_user(c, &d, sink);
+                            } else {
+                                self.load(c, &d, sink);
+                            }
                         }
                         None => {
                             self.status =
@@ -793,6 +856,67 @@ mod tests {
         assert!(matches!(
             &rec.take()[..],
             [Command::SearchContracts { pattern, .. }] if pattern.len() == MAX_SYMBOL_INPUT
+        ));
+    }
+
+    #[test]
+    fn only_user_choices_are_passed_to_the_link_group() {
+        let rec = Recorder::default();
+        let mut p = ChartPanel::new(1, Timeframe::Day1, false);
+        // Start-up resolution: not passed on.
+        p.set_pending_symbol("AAPL");
+        p.on_connected(&rec);
+        let req = ids(&rec.take())[0];
+        p.handle_event(
+            Event::ContractSearchResults {
+                req_id: req,
+                results: vec![desc(aapl(), "APPLE INC")],
+            },
+            &rec,
+        );
+        assert_eq!(p.contract(), Some(&aapl()));
+        assert!(p.take_symbol_change().is_none());
+        rec.take();
+        // Enter in the symbol field: passed on.
+        p.request_symbol("MSFT", &rec);
+        let req = ids(&rec.take())[0];
+        let msft = ContractRef::stock("MSFT", "NASDAQ");
+        p.handle_event(
+            Event::ContractSearchResults {
+                req_id: req,
+                results: vec![desc(msft.clone(), "MICROSOFT")],
+            },
+            &rec,
+        );
+        assert_eq!(
+            p.take_symbol_change(),
+            Some((msft.clone(), "MICROSOFT".into()))
+        );
+        assert!(p.take_symbol_change().is_none());
+        // Autocomplete pick: passed on; loads from elsewhere: not.
+        p.load_by_user(aapl(), "APPLE INC", &rec);
+        assert_eq!(p.take_symbol_change().map(|c| c.0), Some(aapl()));
+        p.load(msft, "", &rec);
+        assert!(p.take_symbol_change().is_none());
+    }
+
+    #[test]
+    fn restored_contract_loads_on_connect() {
+        let rec = Recorder::default();
+        let mut p = ChartPanel::new(1, Timeframe::Hour1, false);
+        p.set_pending_symbol("X");
+        p.restore_contract(aapl(), "APPLE INC");
+        assert!(rec.take().is_empty());
+        assert!(p.pending_symbol().is_none());
+        assert_eq!(p.title(), "AAPL · 1h");
+        p.on_connected(&rec);
+        let cmds = rec.take();
+        assert!(matches!(
+            &cmds[..],
+            [
+                Command::RequestHistory { .. },
+                Command::SubscribeBars { .. }
+            ]
         ));
     }
 

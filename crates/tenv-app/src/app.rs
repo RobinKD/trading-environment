@@ -1,14 +1,18 @@
-//! The eframe application: dock layout of chart panels, menu bar and status bar.
+//! The eframe application: dock layout of chart and watchlist panels, menu bar (new panels,
+//! layouts) and status bar.
 
 use egui::{Color32, RichText, Ui, WidgetText};
 use egui_dock::tab_viewer::OnCloseResponse;
-use egui_dock::{DockArea, DockState, NodeIndex, NodePath, Style, TabViewer};
+use egui_dock::{DockArea, DockState, NodePath, Style, TabViewer};
 use tenv_core::{
     BackendHandle, BackendKind, Command, ConnectionConfig, ConnectionState, Event, LineUsage,
     Timeframe,
 };
+use tenv_store::{Store, WatchlistSummary};
 
 use crate::args::ChartSpec;
+use crate::layout;
+use crate::linking::LinkGroup;
 use crate::panel::PanelId;
 use crate::sink::CommandSink;
 use crate::state::{AppState, MAX_EVENTS_PER_FRAME};
@@ -20,48 +24,137 @@ pub struct TradingApp {
     dock: DockState<PanelId>,
     /// Reused buffer for draining events.
     events: Vec<Event>,
+    store: Store,
+    /// Why the database file is not used (the app runs on an in-memory store then).
+    store_error: Option<String>,
+    /// Name the layout is saved under (on exit and by "Save layout"); `None` until the user
+    /// names one (e.g. a `--chart` session).
+    layout_name: Option<String>,
+    /// Last layout operation's message (error or confirmation).
+    layout_message: Option<(String, bool)>,
+    /// Stored watchlists, for the watchlist panels' selectors.
+    lists: Vec<WatchlistSummary>,
+    /// Text of the "Save layout as" field.
+    save_as: String,
 }
 
 impl TradingApp {
-    /// Builds the app, connects the backend and opens the start-up charts.
-    pub fn new(backend: BackendHandle, charts: &[ChartSpec], always_open: bool) -> Self {
+    /// Builds the app: seeds the default watchlist on first start, opens the start-up layout
+    /// (`--chart` arguments, else the last used layout, else the default) and connects the
+    /// backend. `store_error` is shown in the status bar when `store` is an in-memory fallback.
+    pub fn new(
+        backend: BackendHandle,
+        mut store: Store,
+        store_error: Option<String>,
+        charts: &[ChartSpec],
+        always_open: bool,
+    ) -> Self {
+        if let Err(e) = store.seed_default_watchlist() {
+            tracing::warn!("cannot create the default watchlist: {e}");
+        }
         let mut state = AppState::new(always_open);
-        let specs = if charts.is_empty() {
-            ChartSpec::defaults()
-        } else {
-            charts.to_vec()
-        };
-        let ids: Vec<PanelId> = specs
-            .iter()
-            .map(|s| {
-                let id = state.add_panel_with_symbol(&s.symbol, s.timeframe, &backend);
-                if let Some(p) = state.panel_mut(id) {
-                    p.set_chart_type(s.chart_type);
-                }
-                id
-            })
-            .collect();
+        let start = layout::startup(&mut state, &store, charts, &backend);
         CommandSink::send(&backend, Command::Connect(ConnectionConfig::default()));
-        Self {
-            dock: initial_layout(&ids),
+        let mut app = Self {
             backend,
             state,
+            dock: start.dock,
             events: Vec::new(),
-        }
+            store,
+            store_error,
+            layout_name: start.name,
+            layout_message: start.error.map(|e| (e, true)),
+            lists: Vec::new(),
+            save_as: String::new(),
+        };
+        app.refresh_lists();
+        app
     }
 
     pub fn state(&self) -> &AppState {
         &self.state
     }
 
-    /// Applies pending backend events (bounded per frame). Returns `true` if more are waiting.
+    pub fn dock(&self) -> &DockState<PanelId> {
+        &self.dock
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Name the layout is saved under on exit, if any.
+    pub fn layout_name(&self) -> Option<&str> {
+        self.layout_name.as_deref()
+    }
+
+    fn refresh_lists(&mut self) {
+        match self.store.watchlists() {
+            Ok(l) => self.lists = l,
+            Err(e) => tracing::warn!("cannot list watchlists: {e}"),
+        }
+    }
+
+    /// Applies pending backend events (bounded per frame) and passes chart symbol changes on to
+    /// linked charts. Returns `true` if more events are waiting.
     pub fn drain_events(&mut self) -> bool {
         self.events.extend(self.backend.drain(MAX_EVENTS_PER_FRAME));
         let more = self.events.len() == MAX_EVENTS_PER_FRAME;
         for ev in self.events.drain(..) {
             self.state.apply(ev, &self.backend);
         }
+        self.after_changes();
         more
+    }
+
+    /// Linking and watchlist changes queued by events or the UI.
+    fn after_changes(&mut self) {
+        self.state.propagate_links(&self.backend);
+        let had_actions = self.state.watchlists().any(|w| w.has_actions());
+        if had_actions {
+            for id in self
+                .state
+                .process_watchlist_actions(&mut self.store, &self.backend)
+            {
+                self.dock.push_to_focused_leaf(id);
+            }
+            self.refresh_lists();
+        }
+    }
+
+    /// Saves the current layout as `name` (and makes it the layout saved on exit).
+    pub fn save_layout_as(&mut self, name: &str) -> Result<(), String> {
+        let name = tenv_store::validate_name(name).map_err(|e| e.to_string())?;
+        layout::save_named(&self.state, &self.dock, &self.store, &name)?;
+        self.layout_name = Some(name);
+        Ok(())
+    }
+
+    /// Saves the current layout under its name; `Err` if it has none yet.
+    pub fn save_layout(&mut self) -> Result<String, String> {
+        let name = self
+            .layout_name
+            .clone()
+            .ok_or_else(|| "this layout has no name yet: use Save layout as".to_owned())?;
+        self.save_layout_as(&name)?;
+        Ok(name)
+    }
+
+    /// Replaces the panels with stored layout `name`.
+    pub fn load_layout(&mut self, name: &str) -> Result<(), String> {
+        let dock = layout::load_named(&mut self.state, &self.store, name, &self.backend)?;
+        self.dock = dock;
+        self.layout_name = Some(name.to_owned());
+        Ok(())
+    }
+
+    /// Saves the layout under its name, if it has one (app exit).
+    pub fn save_on_exit(&mut self) {
+        if let Some(name) = self.layout_name.clone() {
+            if let Err(e) = self.save_layout_as(&name) {
+                tracing::warn!("layout not saved on exit: {e}");
+            }
+        }
     }
 
     /// Opens a new chart: a copy of the focused chart's symbol and timeframe, or SPY daily.
@@ -90,6 +183,23 @@ impl TradingApp {
         self.dock.push_to_focused_leaf(id);
     }
 
+    fn new_watchlist(&mut self) {
+        let id = self
+            .state
+            .add_watchlist_panel(None, LinkGroup::None, &self.store, &self.backend);
+        self.dock.push_to_focused_leaf(id);
+    }
+
+    fn report(&mut self, r: Result<String, String>) {
+        self.layout_message = Some(match r {
+            Ok(msg) => (msg, false),
+            Err(e) => {
+                tracing::warn!("{e}");
+                (e, true)
+            }
+        });
+    }
+
     fn menu_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Trading Environment").strong());
@@ -97,10 +207,96 @@ impl TradingApp {
             if ui.button("+ New chart").clicked() {
                 self.new_chart();
             }
+            if ui.button("+ Watchlist").clicked() {
+                self.new_watchlist();
+            }
+            ui.separator();
+            self.layout_menu(ui);
         });
     }
 
-    fn status_bar(&self, ui: &mut Ui) {
+    fn layout_menu(&mut self, ui: &mut Ui) {
+        let title = match &self.layout_name {
+            Some(n) => format!("Layout: {n}"),
+            None => "Layout: (unsaved)".to_owned(),
+        };
+        ui.menu_button(title, |ui| {
+            if ui
+                .add_enabled(self.layout_name.is_some(), egui::Button::new("Save layout"))
+                .clicked()
+            {
+                let r = self.save_layout().map(|n| format!("Layout `{n}` saved"));
+                self.report(r);
+                ui.close();
+            }
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.save_as)
+                        .hint_text("Name")
+                        .desired_width(120.0)
+                        .char_limit(tenv_store::MAX_NAME_LEN),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Save as").clicked() || enter) && !self.save_as.trim().is_empty() {
+                    let name = self.save_as.trim().to_owned();
+                    let r = self
+                        .save_layout_as(&name)
+                        .map(|()| format!("Layout `{name}` saved"));
+                    if r.is_ok() {
+                        self.save_as.clear();
+                    }
+                    self.report(r);
+                    ui.close();
+                }
+            });
+            ui.separator();
+            let layouts = match self.store.layouts() {
+                Ok(l) => l,
+                Err(e) => {
+                    ui.label(RichText::new(e.to_string()).color(Color32::from_rgb(239, 83, 80)));
+                    Vec::new()
+                }
+            };
+            if layouts.is_empty() {
+                ui.label(RichText::new("No saved layouts").weak());
+            }
+            let mut load = None;
+            let mut delete = None;
+            for l in &layouts {
+                let current = self.layout_name.as_deref() == Some(l.name.as_str());
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(current, l.name.as_str()).clicked() {
+                        load = Some(l.name.clone());
+                    }
+                    if ui
+                        .add_enabled(!current, egui::Button::new("x").small())
+                        .on_hover_text("Delete this layout")
+                        .on_disabled_hover_text("The open layout cannot be deleted")
+                        .clicked()
+                    {
+                        delete = Some(l.name.clone());
+                    }
+                });
+            }
+            if let Some(name) = load {
+                let r = self
+                    .load_layout(&name)
+                    .map(|()| format!("Layout `{name}` loaded"));
+                self.report(r);
+                ui.close();
+            }
+            if let Some(name) = delete {
+                let r = self
+                    .store
+                    .delete_layout(&name)
+                    .map(|_| format!("Layout `{name}` deleted"))
+                    .map_err(|e| e.to_string());
+                self.report(r);
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (text, color) = connection_label(self.state.connection());
             status_dot(ui, color);
@@ -114,7 +310,9 @@ impl TradingApp {
                         ui.visuals().text_color()
                     };
                     ui.label(RichText::new(format!("Lines {}/{}", l.used, l.limit)).color(color))
-                        .on_hover_text("Market-data lines in use / limit");
+                        .on_hover_text(
+                            "Market-data lines in use / limit (chart bars and watchlist quotes)",
+                        );
                 }
                 None => {
                     ui.label("Lines -");
@@ -125,6 +323,27 @@ impl TradingApp {
                 ui.separator();
                 ui.label(RichText::new(format!("{dropped} updates coalesced")).weak())
                     .on_hover_text("Quote/forming-bar updates skipped because newer ones followed");
+            }
+            if let Some(e) = &self.store_error {
+                ui.separator();
+                ui.label(
+                    RichText::new("Storage: in memory only").color(Color32::from_rgb(239, 83, 80)),
+                )
+                .on_hover_text(format!(
+                    "{e}\nWatchlists and layouts will not be kept after exit."
+                ));
+            }
+            if let Some((msg, is_error)) = &self.layout_message {
+                ui.separator();
+                let color = if *is_error {
+                    Color32::from_rgb(239, 83, 80)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let resp = ui.label(RichText::new(msg).color(color));
+                if resp.on_hover_text("Click to dismiss").clicked() {
+                    self.layout_message = None;
+                }
             }
             if let Some(e) = self.state.last_error() {
                 ui.separator();
@@ -167,30 +386,12 @@ fn connection_label(state: &ConnectionState) -> (String, Color32) {
     }
 }
 
-/// First chart on the left, the others stacked on the right.
-fn initial_layout(ids: &[PanelId]) -> DockState<PanelId> {
-    let Some((first, rest)) = ids.split_first() else {
-        return DockState::new(Vec::new());
-    };
-    let mut dock = DockState::new(vec![*first]);
-    let surface = dock.main_surface_mut();
-    let mut parent = NodeIndex::root();
-    for (k, id) in rest.iter().enumerate() {
-        let [_, new] = if k == 0 {
-            surface.split_right(parent, 0.55, vec![*id])
-        } else {
-            // Equal heights: the k-th split leaves 1/(n-k) of the column to the new node.
-            let remaining = (rest.len() - k + 1) as f32;
-            surface.split_below(parent, 1.0 / remaining, vec![*id])
-        };
-        parent = new;
-    }
-    dock
-}
-
 struct Viewer<'a> {
     state: &'a mut AppState,
     sink: &'a dyn CommandSink,
+    lists: &'a [WatchlistSummary],
+    /// The tab with keyboard focus in the dock.
+    focused: Option<PanelId>,
     add_requested: bool,
 }
 
@@ -198,19 +399,25 @@ impl TabViewer for Viewer<'_> {
     type Tab = PanelId;
 
     fn id(&mut self, tab: &mut PanelId) -> egui::Id {
-        egui::Id::unique(("chart-panel", *tab))
+        egui::Id::unique(("dock-panel", *tab))
     }
 
     fn title(&mut self, tab: &mut PanelId) -> WidgetText {
+        if let Some(p) = self.state.panel(*tab) {
+            return p.title().into();
+        }
         self.state
-            .panel(*tab)
-            .map_or_else(|| "Chart".to_owned(), |p| p.title())
+            .watchlist(*tab)
+            .map_or_else(|| "Panel".to_owned(), |w| w.title())
             .into()
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut PanelId) {
+        let focused = self.focused == Some(*tab);
         if let Some(p) = self.state.panel_mut(*tab) {
             p.ui(ui, self.sink);
+        } else if let Some(w) = self.state.watchlist_mut(*tab) {
+            w.ui(ui, self.sink, self.lists, focused);
         }
     }
 
@@ -236,12 +443,15 @@ impl eframe::App for TradingApp {
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut add = false;
+        let focused = self.dock.find_active_focused().map(|(_, id)| *id);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let mut viewer = Viewer {
                     state: &mut self.state,
                     sink: &self.backend,
+                    lists: &self.lists,
+                    focused,
                     add_requested: false,
                 };
                 DockArea::new(&mut self.dock)
@@ -254,7 +464,17 @@ impl eframe::App for TradingApp {
         if add {
             self.new_chart();
         }
+        if let Some((_, id)) = self.dock.find_active_focused() {
+            let id = *id;
+            self.state.set_last_chart(id);
+        }
+        // Symbol changes and watchlist actions made in this frame's UI.
+        self.after_changes();
         ui.ctx().output_mut(drop_unsafe_open_urls);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_on_exit();
     }
 }
 
@@ -287,17 +507,6 @@ pub fn drop_unsafe_open_urls(output: &mut egui::PlatformOutput) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn layout_has_one_leaf_per_chart() {
-        for n in 0..5u64 {
-            let ids: Vec<PanelId> = (1..=n).collect();
-            let dock = initial_layout(&ids);
-            let mut tabs: Vec<PanelId> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
-            tabs.sort_unstable();
-            assert_eq!(tabs, ids);
-        }
-    }
 
     #[test]
     fn only_http_links_are_opened() {

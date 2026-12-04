@@ -1,12 +1,13 @@
 //! egui rendering of a chart panel: toolbar (symbol search, timeframe, chart type, RTH toggle,
 //! badges) above the chart.
 
-use egui::{Color32, Key, Popup, PopupCloseBehavior, RichText, Ui};
+use egui::{Key, Popup, PopupCloseBehavior, RichText, Ui};
 use tenv_charts::ChartType;
 use tenv_core::{MarketDataType, Timeframe};
 
 use crate::panel::{ChartPanel, PanelStatus};
 use crate::sink::CommandSink;
+use crate::widgets::{badge, link_chip, DELAYED, ERROR, FROZEN};
 
 /// Timeframes offered in the selector (1 minute to 1 month).
 pub const TIMEFRAMES: [Timeframe; 13] = [
@@ -25,14 +26,14 @@ pub const TIMEFRAMES: [Timeframe; 13] = [
     Timeframe::Month1,
 ];
 
-const DELAYED: Color32 = Color32::from_rgb(255, 152, 0);
-const FROZEN: Color32 = Color32::from_rgb(120, 144, 156);
-const ERROR: Color32 = Color32::from_rgb(239, 83, 80);
-
 impl ChartPanel {
     /// Toolbar plus chart, filling `ui`.
     pub fn ui(&mut self, ui: &mut Ui, sink: &dyn CommandSink) {
         ui.horizontal(|ui| {
+            let mut link = self.link();
+            if link_chip(ui, &mut link) {
+                self.set_link(link);
+            }
             self.symbol_field(ui, sink);
             if !self.description().is_empty() {
                 ui.label(RichText::new(self.description()).weak().small());
@@ -100,7 +101,7 @@ impl ChartPanel {
             });
         if let Some(i) = chosen {
             if let Some(r) = self.search.results.get(i).cloned() {
-                self.load(r.contract, &r.description, sink);
+                self.load_by_user(r.contract, &r.description, sink);
             }
             return;
         }
@@ -176,18 +177,6 @@ impl ChartPanel {
             }
         }
     }
-}
-
-fn badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.25))
-        .stroke(egui::Stroke::new(1.0, color))
-        .corner_radius(3.0)
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).small().strong())
-        })
-        .response
 }
 
 #[cfg(test)]
