@@ -28,11 +28,18 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Indicator conventions | StockCharts conventions: EMA/MACD seeded with the SMA of the first N values; RSI on a flat window = 50 |
 | Intraday bar alignment | Extended-hours series: local clock grid (1h = 09:00, 10:00, ...). RTH-only series: first bar starts at the RTH open (09:30-10:00), like IB with useRTH=1 |
 | Day/week/month stamps | Membership by trading date (CME Sunday-evening session belongs to the following week). Stamp = start of the session containing the period's first data (CME week: Sun 18:00 ET; stock day: 04:00 ext / 09:30 RTH). Weekend/holiday data starts its period. Intraday bars stay on the clock grid |
+| Stamp edge cases | Data in a gap between sessions or on a closed day: trading-day start (Extended) / first RTH open of the date, never later than the data (Regular). Stray pre-market data in an RTH series is stamped at its own time. Weeks are Saturday..Friday trading dates, so weekend data starts the following week |
+| Protocol contract details | The backend sends contract details (time zone, trading/liquid hours, min tick) with search results/history (increment 4), for holiday-aware shading and correct price decimals |
+| Startup layout | Reopen the last saved layout (once tenv-store exists); until then AAPL 5m + SPY 1D |
+| Extended-hours shading | Shade only bars entirely outside regular hours (change in increment 5) |
+| Renderer | eframe with glow only for now; no wgpu fallback |
+| Initial history sizes | 1m 5 D, 5m 20 D, 15m 2 M, 1h 6 M, 1D 2 Y, 1W 10 Y, 1M 30 Y; revisit with TWS pacing |
+| Chart interaction | Double-click resets the view. Increment 5: crosshair time label must not hide the axis label; zoom-out must not open empty space past the last bar; add a 10s timeframe as the smallest (built from 5s real-time bars) |
 
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
 1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
-2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app). 2c data-driven day/week/month stamps.
+2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps.
 3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking.
 4. tenv-ib (ibapi 5.x): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
 5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line).
