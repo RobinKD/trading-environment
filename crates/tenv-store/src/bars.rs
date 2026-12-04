@@ -225,11 +225,10 @@ impl Store {
             "SELECT time, open, high, low, close, volume, wap, count FROM bars
              WHERE series_id = ?1 AND time >= ?2 AND time < ?3 ORDER BY time",
         )?;
-        let rows = stmt
-            .query_map(params![series, s, e], row_to_bar)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (t, mut bar) in rows {
+        let mut rows = stmt.query(params![series, s, e])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (t, mut bar) = row_to_bar(row)?;
             let Ok(time) = Timestamp::from_second(t) else {
                 tracing::warn!("bar cache: skipping bar with invalid time {t}");
                 continue;
