@@ -90,6 +90,11 @@ impl SeriesChange {
     }
 }
 
+/// Most bars a series takes from history and scroll-back (about 55 MB with metadata). Older bars
+/// beyond it are not loaded, so scrolling back (or a huge history answer from the data source)
+/// cannot grow memory without bound.
+pub const MAX_BARS: usize = 500_000;
+
 /// Bars of one instrument and timeframe, oldest first, strictly increasing in time.
 #[derive(Debug, Clone)]
 pub struct BarSeries {
@@ -183,6 +188,9 @@ impl BarSeries {
         let mut bars: Vec<Bar> = history.into_iter().filter(Bar::is_valid).collect();
         bars.sort_by_key(|b| b.time);
         dedup_keep_last(&mut bars);
+        if bars.len() > MAX_BARS {
+            bars.drain(..bars.len() - MAX_BARS);
+        }
         self.bars = bars;
         self.last_forming = false;
         self.rebuild_meta();
@@ -206,6 +214,15 @@ impl BarSeries {
         }
         add.sort_by_key(|b| b.time);
         dedup_keep_last(&mut add);
+        // Keep the newest of the older bars that still fit under the cap; none fit = history
+        // exhausted for the scroll-back trigger.
+        let room = MAX_BARS.saturating_sub(self.bars.len());
+        if add.len() > room {
+            add.drain(..add.len() - room);
+        }
+        if add.is_empty() {
+            return 0;
+        }
         let n = add.len();
         let mut meta = Vec::with_capacity(n + self.meta.len());
         let mut prev: Option<DateTime> = None;
@@ -488,6 +505,31 @@ mod tests {
         assert_eq!(s.prepend(&[]), 0);
         assert_eq!(s.index_at_or_before(d(10)), Some(2));
         assert_eq!(s.index_at_or_before(d(1)), None);
+    }
+
+    #[test]
+    fn series_size_is_capped() {
+        // A data source that keeps answering scroll-back with older bars must not grow the
+        // series (and memory) without bound.
+        let t0 = Timestamp::from_second(1_767_000_000).unwrap();
+        let at = |k: i64| t0 + SignedDuration::from_secs(5 * k);
+        let mut s = BarSeries::new(Timeframe::Sec5, Arc::new(SessionSchedule::always_open()));
+        let n = i64::try_from(MAX_BARS).unwrap();
+        // An oversized history keeps its newest bars.
+        s.set_history((-n - 10..10).map(|k| bar(at(k), 1.0)).collect());
+        assert_eq!(s.len(), MAX_BARS);
+        assert_eq!(s.last().map(|b| b.time), Some(at(9)));
+        assert_eq!(s.first_time(), Some(at(-n + 10)));
+        // Full: scroll-back adds nothing (the trigger then treats history as exhausted).
+        assert_eq!(s.prepend(&[bar(at(-n - 100), 1.0)]), 0);
+        assert_eq!(s.len(), MAX_BARS);
+        // Partly full: only the newest older bars that fit are taken.
+        s.set_history((0..n - 3).map(|k| bar(at(k), 1.0)).collect());
+        let older: Vec<Bar> = (-10..0).map(|k| bar(at(k), 1.0)).collect();
+        assert_eq!(s.prepend(&older), 3);
+        assert_eq!(s.len(), MAX_BARS);
+        assert_eq!(s.first_time(), Some(at(-3)));
+        assert_eq!(s.meta().len(), MAX_BARS);
     }
 
     #[test]
