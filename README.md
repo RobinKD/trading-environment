@@ -11,10 +11,10 @@ project plan and agreed decisions.
 | `crates/tenv-mock` | Deterministic fake market-data backend (random-walk history, live 5-second bars and quotes, delayed-data simulation); used by `--mock` and tests |
 | `crates/tenv-indicators` | Pure, incremental indicators (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume MA) |
 | `crates/tenv-charts` | Chart widget drawn with egui's painter: candles / OHLC / line, volume pane, bar-index time axis in the exchange time zone, auto/manual price axis, crosshair, last-price line, extended-hours shading, pan/zoom, scroll-back |
-| `crates/tenv-app` | The `trading-environment` binary: eframe + egui_dock layout of chart panels, toolbar, status bar |
+| `crates/tenv-store` | Local SQLite database (`rusqlite`, bundled): watchlists, saved layouts, settings and the bar cache (the cache is used once the TWS backend arrives) |
+| `crates/tenv-app` | The `trading-environment` binary: eframe + egui_dock layout of chart and watchlist panels, symbol linking, saved layouts, toolbar, status bar |
 
-The SQLite store, watchlist, indicators on charts and the TWS (`ibapi`) backend come in later
-increments.
+Indicators on charts and the TWS (`ibapi`) backend come in later increments.
 
 ## Development environment
 
@@ -111,6 +111,9 @@ sudo apt install libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
     libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 ```
 
+A minimal container that only runs the binary (e.g. under `xvfb-run`) needs the runtime
+libraries `libxkbcommon-x11-0`, `libgl1`, `libegl1` and `libgl1-mesa-dri`.
+
 ## Building and testing
 
 The same commands work in `nix develop` and with rustup:
@@ -147,11 +150,12 @@ Without `--mock` it prints a short notice and exits with status 2.
 | `--seed N` | Mock: seed of the generated prices (same seed, same data) |
 | `--speed X` | Mock: simulated seconds per real second |
 | `--always-open` | Mock: every instrument trades around the clock (UI work on weekends) |
+| `--data-dir DIR` | Directory of the database `tenv.db` (created if missing). Default: `$XDG_DATA_HOME/trading-environment`, else `~/.local/share/trading-environment` |
 
 Example: `cargo run --release -p tenv-app -- --mock --chart AAPL:5m --chart NQ:15m:line --chart ES:1h:ohlc`.
 
-The mock knows US stocks/ETFs (AAPL, MSFT, SPY, QQQ, ...), futures (ES, NQ, CL, GC as front
-month and continuous) and indices (SPX, NDX, VIX). NQ and NDX simulate a missing real-time
+The mock knows US stocks/ETFs (AAPL, MSFT, SPY, QQQ, every symbol of the default watchlist, ...),
+futures (ES, NQ, CL, GC as front month and continuous) and indices (SPX, NDX, VIX). NQ and NDX simulate a missing real-time
 entitlement and show a **Delayed** badge.
 
 ### Using the charts
@@ -168,6 +172,53 @@ entitlement and show a **Delayed** badge.
 | Layout | Drag tabs to split or regroup; `+` in a tab bar or "+ New chart" opens a copy of the focused chart |
 
 The status bar shows the connection state and market-data lines in use (IB's default limit is
-100 concurrent lines; panels on the same symbol share one).
+100 concurrent lines). Chart bars and watchlist quotes both count; panels showing the same
+symbol share a line.
+
+### Watchlists
+
+The first start creates the watchlist "Default" (market, tech, energy, healthcare, financials,
+consumer staples, crypto-related stocks and continuous futures, in sections).
+
+| Action | How |
+|---|---|
+| Open in a chart | Click a row (see symbol linking below) |
+| Add a symbol | Type in "Add symbol" (autocomplete), click a result or press Enter |
+| Remove a symbol or section | Right-click the row, "Remove"; or select it and press Delete |
+| Reorder | Right-click, "Move up" / "Move down" (manual order only) |
+| Sort | Click a column header: ascending, descending, back to the list order. Sorted views hide the sections |
+| Lists | Pick a list in the selector; the "..." menu creates, renames and deletes lists and adds sections |
+| More watchlists | "+ Watchlist" in the menu bar (several panels may show the same list) |
+
+### Symbol linking
+
+The coloured square at the left of each chart and watchlist toolbar is its link group (five
+colours, or hollow for unlinked):
+
+- Choosing a symbol in a chart (Enter or autocomplete) loads it into every other chart of the
+  same colour; each keeps its own timeframe.
+- Clicking a watchlist row loads the symbol into all charts of the watchlist's colour. An unlinked
+  watchlist loads into the most recently focused chart (or opens a new daily chart).
+
+The default layout links the watchlist and the AAPL 5m chart (red); SPY 1D is unlinked.
+
+### Layouts
+
+The "Layout" menu saves the arrangement of panels with each panel's symbol, timeframe, chart type,
+link group, watchlist and sort order:
+
+- "Save layout" saves the open layout under its name; "Save as" stores it under a new name.
+- Click a saved layout to open it; "x" deletes one (not the open one).
+- The open layout is saved automatically on exit and reopened at the next start. The first start
+  opens the built-in layout (watchlist, AAPL 5m, SPY 1D), saved as "Default".
+- `--chart` arguments replace the saved layout for that session; such a session is not saved on
+  exit unless you use "Save as".
+
+### Data
+
+Everything is stored in one SQLite file, `tenv.db`, in the data directory (see `--data-dir`); the
+file is readable by your user only (mode 0600). If it cannot be opened, the app runs with an
+in-memory database and says so in the status bar ("Storage: in memory only"); nothing is saved
+then. With `--mock`, no market data is written to the bar cache.
 
 Logging goes to stderr; set `RUST_LOG=debug` (or e.g. `RUST_LOG=tenv_app=debug`) for more.
