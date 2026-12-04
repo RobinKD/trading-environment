@@ -39,12 +39,19 @@ Decisions taken during the work, binding like the table above. Add new ones here
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
 1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
-2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps.
+2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps: **done**. Nix flake dev environment (`flake.nix`, `tenv-run` runner, README): **done**.
 3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking.
 4. tenv-ib (ibapi 5.x): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
-5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line).
+5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line). Also from the 2b answers: shade only bars entirely outside RTH, fix the crosshair label and zoom-out issues, add a 10s timeframe as the smallest.
 
 To verify on the owner's machine with TWS (increment 4): how IB stamps `1 W` / `1 M` bars around holidays (e.g. Presidents' Day); whether real-time bars count against the line limit; CME regular-hours times once `tradingHours`/`liquidHours` are loaded.
+
+Open follow-ups (carry into the increments named):
+- Increment 3: validate `SessionSchedule` on deserialize (`serde(try_from)`) before tenv-store persists schedules; bound the `provisional` tick map when ticks arrive without base bars.
+- Increment 4: reject far-future live bars in tenv-ib; put contract details into the protocol; mock weekly `EndDuration` history starting on a weekend returns one bar fewer (Saturday–Friday weeks), which matters for the cache and pacing.
+- M4 (links): clear `LD_LIBRARY_PATH` and the Mesa/EGL variables when spawning the browser, so the Nix fallback doesn't leak into it.
+- Optional: pin nixGL to a commit in the README; consider `resolver.feature-unification = "workspace"` to avoid dependency rebuilds when alternating `-p tenv-app` and `--workspace` builds; `paste` (via egui_dock) is unmaintained, build-time only.
+- An IB override opening before the template trading-day start (e.g. CME 16:30 instead of 17:00 CT) counts toward the previous trading date; the owner chose to leave it.
 
 Session setup: a fresh cloud container needs the eframe system libraries and Xvfb (see README) and `cargo install --locked cargo-audit`.
 
