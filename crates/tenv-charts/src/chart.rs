@@ -282,7 +282,7 @@ impl Chart {
                 Stroke::new(1.0, self.style.pane_separator),
             );
         }
-        self.paint_last_price(&painter, price_rect, areas.price_axis);
+        self.paint_last_price(&painter, price_rect, areas.price_axis, ppp);
         painter.vline(
             areas.price_axis.min.x,
             areas.price_axis.y_range(),
@@ -304,7 +304,14 @@ impl Chart {
         });
         self.paint_legend(&painter, price_rect, hovered_index);
         if let Some(p) = hover {
-            self.paint_crosshair(&painter, &areas, price_rect, volume_rect, p, hovered_index);
+            self.paint_crosshair(
+                &painter,
+                &areas,
+                (price_rect, volume_rect),
+                p,
+                hovered_index,
+                ppp,
+            );
         }
 
         let mut need_older = None;
@@ -676,7 +683,7 @@ impl Chart {
         Some((last.close, last.close >= reference))
     }
 
-    fn paint_last_price(&mut self, painter: &egui::Painter, pane: Rect, axis: Rect) {
+    fn paint_last_price(&mut self, painter: &egui::Painter, pane: Rect, axis: Rect, ppp: f32) {
         let Some((close, up)) = self.last_direction() else {
             return;
         };
@@ -685,12 +692,18 @@ impl Chart {
             return;
         }
         let color = self.style.direction_color(up);
-        painter.extend(Shape::dashed_line(
-            &[pos2(pane.min.x, y), pos2(pane.max.x, y)],
-            Stroke::new(1.0, color),
+        let mut mesh = Mesh::default();
+        dashed_line(
+            &mut mesh,
+            Axis::Horizontal,
+            pane.x_range(),
+            y,
             2.0,
             2.0,
-        ));
+            ppp,
+            color,
+        );
+        painter.add(Shape::mesh(mesh));
         let mut buf = std::mem::take(&mut self.text);
         format_price(&mut buf, close, self.decimals());
         axis_label(
@@ -768,28 +781,21 @@ impl Chart {
         &mut self,
         painter: &egui::Painter,
         areas: &ChartAreas,
-        price_rect: Rect,
-        volume_rect: Option<Rect>,
+        (price_rect, volume_rect): (Rect, Option<Rect>),
         p: Pos2,
         hovered: Option<usize>,
+        ppp: f32,
     ) {
         let px = areas.plot.x_range();
         let x = self.time.x_of(self.time.nearest_index(p.x, px) as f64, px);
-        let stroke = Stroke::new(1.0, self.style.crosshair);
+        let color = self.style.crosshair;
+        let mut mesh = Mesh::default();
         if (areas.plot.min.x..=areas.plot.max.x).contains(&x) {
-            painter.extend(Shape::dashed_line(
-                &[pos2(x, areas.plot.min.y), pos2(x, areas.plot.max.y)],
-                stroke,
-                4.0,
-                4.0,
-            ));
+            let y_range = areas.plot.y_range();
+            dashed_line(&mut mesh, Axis::Vertical, y_range, x, 4.0, 4.0, ppp, color);
         }
-        painter.extend(Shape::dashed_line(
-            &[pos2(areas.plot.min.x, p.y), pos2(areas.plot.max.x, p.y)],
-            stroke,
-            4.0,
-            4.0,
-        ));
+        dashed_line(&mut mesh, Axis::Horizontal, px, p.y, 4.0, 4.0, ppp, color);
+        painter.add(Shape::mesh(mesh));
         let mut buf = std::mem::take(&mut self.text);
         if price_rect.contains(p) {
             format_price(
@@ -887,6 +893,52 @@ impl BarGeometry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+/// Adds a dashed, one-physical-pixel-wide axis-aligned line to `mesh`: dashes of `dash` points
+/// separated by `gap`, starting at `along.min` (the last dash is cut at `along.max`), at
+/// cross-axis position `at` snapped to the centre of its pixel. Two triangles per dash, instead
+/// of a feathered path per dash as with [`Shape::dashed_line`], which made the last-price line
+/// alone cost more than all the candles.
+#[allow(clippy::too_many_arguments)]
+fn dashed_line(
+    mesh: &mut Mesh,
+    axis: Axis,
+    along: egui::Rangef,
+    at: f32,
+    dash: f32,
+    gap: f32,
+    ppp: f32,
+    color: Color32,
+) {
+    let period = dash + gap;
+    if !(along.span() > 0.0 && dash > 0.0 && gap >= 0.0 && period.is_finite() && at.is_finite()) {
+        return;
+    }
+    let geo = BarGeometry::new(1.0, ppp);
+    let c = geo.snap_center(at);
+    let (c0, c1) = (c - geo.px * 0.5, c + geo.px * 0.5);
+    let n = (along.span() / period).ceil() as usize;
+    mesh.reserve_triangles(n * 2);
+    mesh.reserve_vertices(n * 4);
+    for k in 0..n {
+        let a = along.min + k as f32 * period;
+        let b = (a + dash).min(along.max);
+        if b <= a {
+            break;
+        }
+        let r = match axis {
+            Axis::Horizontal => Rect::from_min_max(pos2(a, c0), pos2(b, c1)),
+            Axis::Vertical => Rect::from_min_max(pos2(c0, a), pos2(c1, b)),
+        };
+        mesh.add_colored_rect(r, color);
+    }
+}
+
 /// A filled label on the price axis, vertically centred on `y`.
 fn axis_label(
     painter: &egui::Painter,
@@ -926,6 +978,68 @@ mod tests {
         assert_eq!(g.body_half, 0.5); // never below one pixel
         let g = BarGeometry::new(8.0, f32::NAN);
         assert_eq!(g.px, 1.0);
+    }
+
+    #[test]
+    fn dashed_lines_are_pixel_snapped_and_cut_at_the_end() {
+        let mut m = Mesh::default();
+        let red = Color32::RED;
+        dashed_line(
+            &mut m,
+            Axis::Horizontal,
+            egui::Rangef::new(10.0, 21.0),
+            5.2,
+            2.0,
+            2.0,
+            1.0,
+            red,
+        );
+        // Dashes at 10-12, 14-16, 18-20: three rects.
+        assert_eq!(m.vertices.len(), 12);
+        let ys: Vec<f32> = m.vertices.iter().map(|v| v.pos.y).collect();
+        assert!(ys.iter().all(|y| *y == 5.0 || *y == 6.0), "{ys:?}");
+        let max_x = m.vertices.iter().map(|v| v.pos.x).fold(0.0, f32::max);
+        assert_eq!(max_x, 20.0);
+        // The last dash is cut at the end of the range.
+        let mut m = Mesh::default();
+        dashed_line(
+            &mut m,
+            Axis::Vertical,
+            egui::Rangef::new(0.0, 9.0),
+            3.0,
+            4.0,
+            4.0,
+            2.0,
+            red,
+        );
+        assert_eq!(m.vertices.len(), 8);
+        let max_y = m.vertices.iter().map(|v| v.pos.y).fold(0.0, f32::max);
+        assert_eq!(max_y, 9.0);
+        let xs: Vec<f32> = m.vertices.iter().map(|v| v.pos.x).collect();
+        assert!(xs.iter().all(|x| *x == 3.0 || *x == 3.5), "{xs:?}");
+        // Degenerate input draws nothing.
+        let mut m = Mesh::default();
+        dashed_line(
+            &mut m,
+            Axis::Vertical,
+            egui::Rangef::new(5.0, 5.0),
+            1.0,
+            4.0,
+            4.0,
+            1.0,
+            red,
+        );
+        dashed_line(
+            &mut m,
+            Axis::Vertical,
+            egui::Rangef::new(0.0, 5.0),
+            f32::NAN,
+            4.0,
+            4.0,
+            1.0,
+            red,
+        );
+        assert!(m.vertices.is_empty());
     }
 
     #[test]

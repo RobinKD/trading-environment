@@ -76,6 +76,18 @@ fn chart_showing(
 
 fn frame_benches(cr: &mut Criterion) {
     let mut g = cr.benchmark_group("frame");
+    {
+        // Baseline: egui plus the chart's fixed cost (axes, background) without bars.
+        let ctx = egui::Context::default();
+        let mut c = Chart::new(Timeframe::Min1, Arc::new(SessionSchedule::us_equities()));
+        let mut time = 0.0;
+        g.bench_function("empty chart", |b| {
+            b.iter(|| {
+                time += 0.016;
+                frame(&ctx, &mut c, 1600.0, time, vec![]);
+            })
+        });
+    }
     for (visible, width) in [(500usize, 1600.0f32), (5000, 2600.0)] {
         for t in [ChartType::Candles, ChartType::Line] {
             let ctx = egui::Context::default();
