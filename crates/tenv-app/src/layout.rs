@@ -439,9 +439,11 @@ pub fn capture(state: &AppState, dock: &DockState<PanelId>) -> Option<Layout> {
 const FRACTION_TOLERANCE: f32 = 0.01;
 
 /// Whether `current` differs from `baseline` (the layout as last saved or loaded, captured with
-/// the same panel ids) in a way worth saving. Ignored: which tab of a leaf is active, split
-/// moves below [`FRACTION_TOLERANCE`], chart descriptions, and a chart symbol that only got
-/// resolved to its contract since (`"AAPL"` pending -> the AAPL contract).
+/// the same panel ids) in its structure or settings (owner decision): panels, dock tree and tab
+/// order, split positions, chart timeframe, RTH, chart type and link colour, a watchlist
+/// panel's list and sort. Ignored: which tab of a leaf is active, split moves below
+/// [`FRACTION_TOLERANCE`], and a chart's symbol, contract and description, however they
+/// changed (typing, linking, a watchlist click). The symbols are still saved and restored.
 pub fn has_changes(baseline: &Layout, current: &Layout) -> bool {
     !same_tree(&baseline.dock, &current.dock)
         || baseline.panels.len() != current.panels.len()
@@ -486,27 +488,9 @@ fn same_panel(a: &PanelLayout, b: &PanelLayout) -> bool {
                 && a.rth_only == b.rth_only
                 && a.chart_type == b.chart_type
                 && a.link == b.link
-                && same_symbol(a, b)
         }
         (PanelLayout::Watchlist(a), PanelLayout::Watchlist(b)) => a == b,
         _ => false,
-    }
-}
-
-/// Same contract, or the baseline's pending symbol text resolved to the current contract.
-fn same_symbol(baseline: &ChartLayout, current: &ChartLayout) -> bool {
-    match (&baseline.contract, &current.contract) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => baseline.symbol == current.symbol,
-        (None, Some(c)) => baseline.symbol.as_deref().is_some_and(|s| {
-            let s = s.trim();
-            s.eq_ignore_ascii_case(&c.symbol)
-                || s.eq_ignore_ascii_case(&c.display_name())
-                || c.local_symbol
-                    .as_deref()
-                    .is_some_and(|l| s.eq_ignore_ascii_case(l))
-        }),
-        (Some(_), None) => false,
     }
 }
 
@@ -782,19 +766,39 @@ mod tests {
         }
         assert!(!has_changes(&base, &same));
 
-        // A pending symbol resolved to its contract is not a change; another contract is.
+        // A chart's symbol is not a layout setting: a pending symbol, its resolved contract,
+        // another contract and no symbol at all count as the same layout.
         let mut pending = base.clone();
         if let PanelLayout::Chart(c) = &mut pending.panels[1] {
             c.contract = None;
             c.symbol = Some("aapl".into());
         }
-        assert!(!has_changes(&pending, &base));
-        assert!(has_changes(&base, &pending), "a contract replaced by text");
         let mut msft = base.clone();
         if let PanelLayout::Chart(c) = &mut msft.panels[1] {
             c.contract = Some(ContractRef::stock("MSFT", "NASDAQ"));
+            c.description = "MICROSOFT CORP".into();
         }
-        assert!(has_changes(&pending, &msft));
+        let mut no_symbol = base.clone();
+        if let PanelLayout::Chart(c) = &mut no_symbol.panels[0] {
+            c.contract = None;
+            c.symbol = None;
+        }
+        for (a, b) in [
+            (&pending, &base),
+            (&base, &pending),
+            (&pending, &msft),
+            (&base, &msft),
+            (&base, &no_symbol),
+            (&no_symbol, &msft),
+        ] {
+            assert!(!has_changes(a, b), "{a:?} vs {b:?}");
+        }
+        // A symbol change does not hide a settings change made with it.
+        let mut msft_hourly = msft.clone();
+        if let PanelLayout::Chart(c) = &mut msft_hourly.panels[1] {
+            c.timeframe = Timeframe::Hour1;
+        }
+        assert!(has_changes(&base, &msft_hourly));
 
         let edits: Vec<fn(&mut Layout)> = vec![
             |l| {
