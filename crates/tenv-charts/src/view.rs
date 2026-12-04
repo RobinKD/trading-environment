@@ -230,11 +230,15 @@ impl PriceScale {
 }
 
 /// `[lo, hi]` expanded by `padding` of its span on both sides; flat ranges get a band of 1 % of
-/// the value (or a tiny absolute band around zero).
+/// the value (or a tiny absolute band around zero). Values are first clamped to
+/// `+-f64::MAX / 8` so the range, its span and screen transforms of any finite price stay
+/// finite.
 pub fn fitted_range(lo: f64, hi: f64, padding: f64) -> Option<(f64, f64)> {
     if !(lo.is_finite() && hi.is_finite()) || lo > hi {
         return None;
     }
+    const LIMIT: f64 = f64::MAX / 8.0;
+    let (lo, hi) = (lo.clamp(-LIMIT, LIMIT), hi.clamp(-LIMIT, LIMIT));
     let span = hi - lo;
     if span <= f64::EPSILON * hi.abs().max(lo.abs()).max(1.0) {
         let band = (hi.abs() * 0.01).max(1e-6);
@@ -369,5 +373,25 @@ mod tests {
         p.fit(0.0, 1.0);
         assert!(close(p.min(), -0.08));
         assert_eq!(fitted_range(0.0, 0.0, 0.1), Some((-1e-6, 1e-6)));
+    }
+
+    #[test]
+    fn extreme_prices_keep_a_finite_scale() {
+        // Garbage bars with prices near f64::MAX are finite (so they pass validation), but the
+        // padded range used to overflow to +-inf and every y coordinate became NaN.
+        for (lo, hi) in [(-1e308, 1e308), (f64::MAX, f64::MAX), (-f64::MAX, 1.0)] {
+            let (a, b) = fitted_range(lo, hi, PriceScale::AUTO_PADDING).unwrap();
+            assert!(
+                a.is_finite() && b.is_finite() && a < b,
+                "{lo} {hi}: {a} {b}"
+            );
+            assert!((b - a).is_finite(), "{lo} {hi}: span overflows");
+            let mut p = PriceScale::default();
+            p.fit(lo, hi);
+            for v in [lo, hi, 0.0, 100.0] {
+                let y = p.y_of(v, px(0.0, 400.0));
+                assert!(y.is_finite(), "y_of({v}) with fit({lo}, {hi}) = {y}");
+            }
+        }
     }
 }
