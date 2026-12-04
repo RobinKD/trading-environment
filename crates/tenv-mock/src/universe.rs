@@ -271,6 +271,182 @@ const INDICES: &[(Spec, &str)] = &[
     ),
 ];
 
+/// Stocks/ETFs added in increment 3 for the default watchlist (energy, healthcare, financials,
+/// consumer staples, crypto proxies). They come after the indices so the instruments above keep
+/// their positions and conIds, and with them their generated data.
+const MORE_STOCKS: &[(Spec, &str)] = &[
+    (
+        Spec {
+            sym: "XOM",
+            desc: "EXXON MOBIL CORP",
+            price: 110.0,
+            vol: 0.25,
+            adv: 1.5e7,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "CVX",
+            desc: "CHEVRON CORP",
+            price: 155.0,
+            vol: 0.25,
+            adv: 8e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "XLE",
+            desc: "ENERGY SELECT SECTOR SPDR",
+            price: 90.0,
+            vol: 0.24,
+            adv: 1.5e7,
+        },
+        "ARCA",
+    ),
+    (
+        Spec {
+            sym: "UNH",
+            desc: "UNITEDHEALTH GROUP INC",
+            price: 520.0,
+            vol: 0.28,
+            adv: 4e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "LLY",
+            desc: "ELI LILLY & CO",
+            price: 780.0,
+            vol: 0.32,
+            adv: 3e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "JNJ",
+            desc: "JOHNSON & JOHNSON",
+            price: 155.0,
+            vol: 0.17,
+            adv: 7e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "XLV",
+            desc: "HEALTH CARE SELECT SECTOR SPDR",
+            price: 145.0,
+            vol: 0.14,
+            adv: 8e6,
+        },
+        "ARCA",
+    ),
+    (
+        Spec {
+            sym: "GS",
+            desc: "GOLDMAN SACHS GROUP INC",
+            price: 570.0,
+            vol: 0.28,
+            adv: 2.5e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "XLF",
+            desc: "FINANCIAL SELECT SECTOR SPDR",
+            price: 48.0,
+            vol: 0.18,
+            adv: 4e7,
+        },
+        "ARCA",
+    ),
+    (
+        Spec {
+            sym: "PG",
+            desc: "PROCTER & GAMBLE CO",
+            price: 170.0,
+            vol: 0.16,
+            adv: 7e6,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "KO",
+            desc: "COCA-COLA CO",
+            price: 63.0,
+            vol: 0.15,
+            adv: 1.3e7,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "WMT",
+            desc: "WALMART INC",
+            price: 90.0,
+            vol: 0.2,
+            adv: 1.8e7,
+        },
+        "NYSE",
+    ),
+    (
+        Spec {
+            sym: "COST",
+            desc: "COSTCO WHOLESALE CORP",
+            price: 920.0,
+            vol: 0.22,
+            adv: 2e6,
+        },
+        "NASDAQ",
+    ),
+    (
+        Spec {
+            sym: "XLP",
+            desc: "CONSUMER STAPLES SELECT SECTOR SPDR",
+            price: 80.0,
+            vol: 0.12,
+            adv: 1e7,
+        },
+        "ARCA",
+    ),
+    (
+        Spec {
+            sym: "IBIT",
+            desc: "ISHARES BITCOIN TRUST ETF",
+            price: 55.0,
+            vol: 0.55,
+            adv: 4e7,
+        },
+        "NASDAQ",
+    ),
+    (
+        Spec {
+            sym: "COIN",
+            desc: "COINBASE GLOBAL INC-CLASS A",
+            price: 270.0,
+            vol: 0.8,
+            adv: 9e6,
+        },
+        "NASDAQ",
+    ),
+    (
+        Spec {
+            sym: "MSTR",
+            desc: "MICROSTRATEGY INC-CL A",
+            price: 350.0,
+            vol: 1.0,
+            adv: 2e7,
+        },
+        "NASDAQ",
+    ),
+];
+
 #[derive(Debug, Clone, Copy)]
 enum MonthRule {
     Quarterly,
@@ -314,8 +490,8 @@ fn front_month(today: Date, rule: MonthRule) -> (i32, u32) {
 }
 
 impl Universe {
-    /// The standard mock universe: 13 stocks/ETFs, 4 futures (front month + CONTFUT each) and
-    /// 3 indices. Futures front months are derived from `today`. With `always_open`, every
+    /// The standard mock universe: 13 stocks/ETFs, 4 futures (front month + CONTFUT each),
+    /// 3 indices and 17 more stocks/ETFs (appended last so earlier conIds never change). Futures front months are derived from `today`. With `always_open`, every
     /// instrument trades 24×7 (handy for UI work on weekends).
     pub fn standard(today: Date, always_open: bool) -> Self {
         let sched = |c: &ContractRef| {
@@ -370,6 +546,9 @@ impl Universe {
                 0.01,
                 reversion,
             );
+        }
+        for (spec, primary) in MORE_STOCKS {
+            push(ContractRef::stock(spec.sym, *primary), spec, 0.01, 0.001);
         }
         Self { instruments: out }
     }
@@ -462,7 +641,17 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), u.instruments().len());
-        assert_eq!(u.instruments().len(), 13 + 8 + 3);
+        assert_eq!(u.instruments().len(), 13 + 8 + 3 + 17);
+        // The original instruments keep their conIds (layouts and caches refer to them).
+        let id = |sym: &str| {
+            u.instruments()
+                .iter()
+                .find(|i| i.contract.symbol == sym)
+                .and_then(|i| i.contract.con_id)
+        };
+        assert_eq!(id("AAPL"), Some(900_001));
+        assert_eq!(id("VIX"), Some(900_024));
+        assert_eq!(id("XOM"), Some(900_025));
     }
 
     #[test]

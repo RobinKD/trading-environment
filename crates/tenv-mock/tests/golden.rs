@@ -106,6 +106,24 @@ fn mock_path_is_unchanged_for_seed_7() {
         ("SPX", 0x88793896704068e4),
         ("NDX", 0x36e79e05eb595017),
         ("VIX", 0x6f9fdfb51819d0bc),
+        // Added in increment 3 (default watchlist); appended so the entries above are unchanged.
+        ("XOM", 0x4b8bf30e7e962669),
+        ("CVX", 0x9d1cc706208e694b),
+        ("XLE", 0xa859b766d9162523),
+        ("UNH", 0x850468e9f4653108),
+        ("LLY", 0xe60cb24918af76c2),
+        ("JNJ", 0xded541105051cf30),
+        ("XLV", 0x3cab882b06681fe7),
+        ("GS", 0x07e0432e40498587),
+        ("XLF", 0x7aa3ac4b3e61e2df),
+        ("PG", 0x9a4f2c6b3c9d8e88),
+        ("KO", 0xc3607c472c76f9cf),
+        ("WMT", 0x317dc92469a98767),
+        ("COST", 0x43ff0f503b205cc0),
+        ("XLP", 0xe7781158458f045b),
+        ("IBIT", 0x2677294d52414be9),
+        ("COIN", 0xc7cc4fc998020156),
+        ("MSTR", 0x3638e7e4c705a846),
     ];
     let got_ref: Vec<(&str, u64)> = got.iter().map(|(n, h)| (n.as_str(), *h)).collect();
     assert_eq!(got_ref, expected, "{got:#x?}");
