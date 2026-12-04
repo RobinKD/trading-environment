@@ -895,7 +895,6 @@ fn gap_transition(
         .map(|(t, _)| t)
 }
 
-/// `local` read as UTC, saturating at jiff's timestamp limits (last-resort fallback).
 /// Sorts spans and merges overlapping ones, so overrides are always sorted and
 /// non-overlapping (what [`SessionSchedule::validate`] requires).
 fn coalesce(spans: &mut Vec<UtcSpan>) {
@@ -910,6 +909,7 @@ fn coalesce(spans: &mut Vec<UtcSpan>) {
     *spans = out;
 }
 
+/// `local` read as UTC, saturating at jiff's timestamp limits (last-resort fallback).
 fn local_as_utc(local: DateTime) -> Timestamp {
     Offset::UTC
         .to_timestamp(local)
