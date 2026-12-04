@@ -11,7 +11,7 @@ use tenv_core::{
 use tenv_store::{Store, WatchlistSummary};
 
 use crate::args::ChartSpec;
-use crate::confirm::{Answer, Confirm, Confirmation, PendingAction};
+use crate::confirm::{Answer, Choice, Confirm, Confirmation, PendingAction};
 use crate::layout::{self, Layout};
 use crate::linking::LinkGroup;
 use crate::panel::PanelId;
@@ -156,6 +156,14 @@ impl TradingApp {
         self.execute(action)
     }
 
+    /// The user took the pending question's preferred choice (e.g. "Save, then load"): carries
+    /// it out and returns its outcome. `None`, with the question still open, if no choice is
+    /// offered or it is unavailable.
+    pub fn choose_preferred_pending(&mut self) -> Outcome {
+        let action = self.confirm.choose_preferred()?;
+        self.execute(action)
+    }
+
     /// The user cancelled the pending action: nothing changes.
     pub fn cancel_pending(&mut self) {
         self.confirm.cancel();
@@ -174,6 +182,9 @@ impl TradingApp {
                 self.load_layout(&name)
                     .map(|()| format!("Layout `{name}` loaded")),
             ),
+            PendingAction::SaveThenLoadLayout { save, load } => {
+                Some(self.save_then_load(&save, &load))
+            }
             PendingAction::SaveLayoutAs { name } => Some(
                 self.save_layout_as(&name)
                     .map(|()| format!("Layout `{name}` saved")),
@@ -264,8 +275,24 @@ impl TradingApp {
         Ok(())
     }
 
+    /// Saves the current layout under `save` (its own name), then loads stored layout `load`.
+    /// If the save fails nothing is loaded and the unsaved changes stay.
+    fn save_then_load(&mut self, save: &str, load: &str) -> Result<String, String> {
+        if self.layout_name.as_deref() != Some(save) {
+            return Err(format!(
+                "the open layout is no longer `{save}`: nothing saved, `{load}` not loaded"
+            ));
+        }
+        self.save_layout_as(save)
+            .map_err(|e| format!("layout `{save}` not saved, so `{load}` was not loaded: {e}"))?;
+        self.load_layout(load)
+            .map(|()| format!("Layout `{save}` saved, `{load}` loaded"))
+            .map_err(|e| format!("layout `{save}` saved, but `{load}` could not be loaded: {e}"))
+    }
+
     /// Loads stored layout `name` (the open one too, to revert to it): right away if the
-    /// current layout has no unsaved changes, else after confirmation.
+    /// current layout has no unsaved changes, else after the user chose "Save, then load"
+    /// (only offered when the layout has a name) or "Discard and load".
     pub fn request_load_layout(&mut self, name: &str) -> Outcome {
         if self.layout_has_changes() {
             let message = match self.layout_name.as_deref() {
@@ -277,14 +304,40 @@ impl TradingApp {
                 ),
                 None => format!("The current layout is not saved. Discard it and load {name}?"),
             };
-            self.confirm.request(Confirmation::new(
-                PendingAction::LoadLayout {
-                    name: name.to_owned(),
+            // "Save, then load" saves under the current name, so it needs one: a session
+            // without a name (e.g. `--chart`) is never saved implicitly.
+            let save = match &self.layout_name {
+                Some(current) => Choice {
+                    action: PendingAction::SaveThenLoadLayout {
+                        save: current.clone(),
+                        load: name.to_owned(),
+                    },
+                    label: "Save, then load",
+                    unavailable: None,
                 },
-                "Unsaved layout changes",
-                message,
-                "Discard and load",
-            ));
+                None => Choice {
+                    action: PendingAction::LoadLayout {
+                        name: name.to_owned(),
+                    },
+                    label: "Save, then load",
+                    unavailable: Some(
+                        "This layout has no name, so it cannot be saved here. \
+                         Use Layout > Save as first to keep it."
+                            .to_owned(),
+                    ),
+                },
+            };
+            self.confirm.request(
+                Confirmation::new(
+                    PendingAction::LoadLayout {
+                        name: name.to_owned(),
+                    },
+                    "Unsaved layout changes",
+                    message,
+                    "Discard and load",
+                )
+                .with_preferred(save),
+            );
             return None;
         }
         Some(

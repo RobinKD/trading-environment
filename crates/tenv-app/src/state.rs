@@ -368,6 +368,7 @@ impl AppState {
             }
             PendingAction::DeleteLayout { .. }
             | PendingAction::LoadLayout { .. }
+            | PendingAction::SaveThenLoadLayout { .. }
             | PendingAction::SaveLayoutAs { .. } => {}
         }
     }

@@ -2,8 +2,10 @@
 //! overwrite or discard changes, asks first).
 //!
 //! [`Confirm`] holds at most one [`Confirmation`]: the action waiting for the user's answer and
-//! the text shown for it. The state machine (request -> pending -> confirmed or cancelled) is
-//! plain data, tested without a window; [`Confirm::ui`] draws it as an egui [`Modal`] that
+//! the text shown for it, optionally with a [`Choice`] the dialog prefers over the destructive
+//! confirm button (e.g. "Save, then load" next to "Discard and load"). The state machine
+//! (request -> pending -> confirmed, preferred choice taken, or cancelled) is plain data,
+//! tested without a window; [`Confirm::ui`] draws it as an egui [`Modal`] that
 //! blocks the rest of the UI until it is answered.
 //!
 //! [`Modal`]: egui::Modal
@@ -31,6 +33,27 @@ pub enum PendingAction {
     LoadLayout { name: String },
     /// Save the current layout as `name`, replacing the stored layout of that name.
     SaveLayoutAs { name: String },
+    /// Save the current layout (which has unsaved changes) under its own name `save`, then
+    /// load stored layout `load`; nothing is loaded if the save fails.
+    SaveThenLoadLayout { save: String, load: String },
+}
+
+/// A non-destructive answer offered before the confirm button, and taken by Enter when
+/// available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub action: PendingAction,
+    /// Button label, e.g. "Save, then load".
+    pub label: &'static str,
+    /// Why the choice cannot be taken now (the button is shown disabled with this as its
+    /// tooltip); `None`: available.
+    pub unavailable: Option<String>,
+}
+
+impl Choice {
+    pub fn is_available(&self) -> bool {
+        self.unavailable.is_none()
+    }
 }
 
 /// A pending confirmation: the action and the text of the dialog.
@@ -43,6 +66,8 @@ pub struct Confirmation {
     pub message: String,
     /// Label of the confirm button, e.g. "Remove".
     pub confirm_label: &'static str,
+    /// A safer answer preferred over the confirm button, if any.
+    pub preferred: Option<Choice>,
 }
 
 impl Confirmation {
@@ -57,7 +82,19 @@ impl Confirmation {
             title: title.into(),
             message: message.into(),
             confirm_label,
+            preferred: None,
         }
+    }
+
+    /// Adds a preferred, non-destructive choice (see [`Choice`]).
+    pub fn with_preferred(mut self, choice: Choice) -> Self {
+        self.preferred = Some(choice);
+        self
+    }
+
+    /// The preferred choice, if offered and available.
+    fn available_preferred(&self) -> Option<&Choice> {
+        self.preferred.as_ref().filter(|c| c.is_available())
     }
 }
 
@@ -113,6 +150,16 @@ impl Confirm {
         self.pending.take().map(|c| c.action)
     }
 
+    /// The user took the [preferred choice](Confirmation::preferred): returns its action.
+    /// `None` (and the question stays open) if no choice is offered or it is unavailable.
+    pub fn choose_preferred(&mut self) -> Option<PendingAction> {
+        let action = self.pending.as_ref()?.available_preferred()?.action.clone();
+        self.fresh = false;
+        self.opened_at = None;
+        self.pending = None;
+        Some(action)
+    }
+
     /// The user cancelled: the action is dropped.
     pub fn cancel(&mut self) {
         self.fresh = false;
@@ -120,10 +167,12 @@ impl Confirm {
         self.pending = None;
     }
 
-    /// Draws the pending confirmation as a modal dialog. Enter (a new press, not key repeat) or
-    /// the confirm button confirms (Enter on a focused "Cancel" cancels); Escape, "Cancel" or a
-    /// click outside the dialog cancels. The confirm answer is only accepted [`ARM_DELAY`] after
-    /// the dialog appeared. Returns the answer given in this frame, if any.
+    /// Draws the pending confirmation as a modal dialog: the preferred choice (if offered), the
+    /// confirm button and "Cancel". Enter (a new press, not key repeat) takes the default
+    /// answer, drawn in bold: the preferred choice when available, else the confirm button
+    /// (Enter on a focused "Cancel" cancels). Escape, "Cancel" or a click outside the dialog
+    /// cancels. The preferred choice and the confirm answer are only accepted [`ARM_DELAY`]
+    /// after the dialog appeared. Returns the answer given in this frame, if any.
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let c = self.pending.as_ref()?;
         // Input of the frame that opened the dialog belongs to whatever opened it.
@@ -135,6 +184,7 @@ impl Confirm {
             let wait = (ARM_DELAY - since_open).max(0.0);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        let default_preferred = c.available_preferred().is_some();
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique("tenv-confirm")).show(ctx, |ui| {
             ui.set_max_width(380.0);
@@ -143,12 +193,32 @@ impl Confirm {
             ui.label(c.message.as_str());
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let confirm = egui::Button::new(RichText::new(c.confirm_label).strong());
+                if let Some(p) = &c.preferred {
+                    let text = RichText::new(p.label);
+                    let button = egui::Button::new(if default_preferred {
+                        text.strong()
+                    } else {
+                        text
+                    });
+                    let mut resp = ui.add_enabled(armed && p.is_available(), button);
+                    if let Some(why) = &p.unavailable {
+                        resp = resp.on_disabled_hover_text(why.as_str());
+                    }
+                    if resp.clicked() {
+                        answer = Some(Picked::Preferred);
+                    }
+                }
+                let text = RichText::new(c.confirm_label);
+                let confirm = egui::Button::new(if default_preferred {
+                    text
+                } else {
+                    text.strong()
+                });
                 if ui.add_enabled(armed, confirm).clicked() {
-                    answer = Some(true);
+                    answer = Some(Picked::Confirm);
                 }
                 if ui.button("Cancel").clicked() {
-                    answer = Some(false);
+                    answer = Some(Picked::Cancel);
                 }
             });
             ui.min_rect()
@@ -156,19 +226,32 @@ impl Confirm {
         self.dialog_rect = Some(modal.inner);
         if live && answer.is_none() {
             if consume_enter_press(ctx) && armed {
-                answer = Some(true);
+                answer = Some(if default_preferred {
+                    Picked::Preferred
+                } else {
+                    Picked::Confirm
+                });
             } else if modal.should_close() {
-                answer = Some(false);
+                answer = Some(Picked::Cancel);
             }
         }
         match answer? {
-            true => self.confirm().map(Answer::Confirmed),
-            false => {
+            Picked::Preferred => self.choose_preferred().map(Answer::Confirmed),
+            Picked::Confirm => self.confirm().map(Answer::Confirmed),
+            Picked::Cancel => {
                 self.cancel();
                 Some(Answer::Cancelled)
             }
         }
     }
+}
+
+/// The button (or key) answered in one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Picked {
+    Preferred,
+    Confirm,
+    Cancel,
 }
 
 /// Consumes this frame's Enter presses; `true` if one of them is a new press. Key-repeat events
@@ -410,5 +493,137 @@ mod tests {
         frame(&ctx, &mut c, vec![]);
         wait(&ctx, &mut c);
         assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), deleted("Swing"));
+    }
+
+    fn load_over_changes(available: bool) -> Confirmation {
+        Confirmation::new(
+            PendingAction::LoadLayout {
+                name: "Swing".into(),
+            },
+            "Unsaved layout changes",
+            "The layout Default has unsaved changes.",
+            "Discard and load",
+        )
+        .with_preferred(Choice {
+            action: PendingAction::SaveThenLoadLayout {
+                save: "Default".into(),
+                load: "Swing".into(),
+            },
+            label: "Save, then load",
+            unavailable: (!available).then(|| "no name".to_owned()),
+        })
+    }
+
+    fn discarded() -> Option<Answer> {
+        Some(Answer::Confirmed(PendingAction::LoadLayout {
+            name: "Swing".into(),
+        }))
+    }
+
+    fn saved_then_loaded() -> Option<Answer> {
+        Some(Answer::Confirmed(PendingAction::SaveThenLoadLayout {
+            save: "Default".into(),
+            load: "Swing".into(),
+        }))
+    }
+
+    #[test]
+    fn preferred_choice_state() {
+        let mut c = Confirm::default();
+        assert_eq!(c.choose_preferred(), None, "nothing pending");
+        // No choice offered: the question stays open.
+        c.request(delete_layout("Swing"));
+        assert_eq!(c.choose_preferred(), None);
+        assert!(c.is_pending());
+        c.cancel();
+
+        c.request(load_over_changes(true));
+        assert_eq!(
+            c.choose_preferred(),
+            Some(PendingAction::SaveThenLoadLayout {
+                save: "Default".into(),
+                load: "Swing".into()
+            })
+        );
+        assert!(!c.is_pending());
+
+        // An unavailable choice cannot be taken; the destructive answer still can.
+        c.request(load_over_changes(false));
+        assert_eq!(c.choose_preferred(), None);
+        assert!(c.is_pending());
+        assert_eq!(
+            c.confirm(),
+            Some(PendingAction::LoadLayout {
+                name: "Swing".into()
+            })
+        );
+    }
+
+    #[test]
+    fn enter_takes_the_preferred_choice_when_available() {
+        let ctx = egui::Context::default();
+        let mut c = Confirm::default();
+        c.request(load_over_changes(true));
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), None, "opening frame");
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), None, "not armed");
+        // Enter held down from before the dialog was armed does not count either.
+        let down = vec![key_event(Key::Enter, true)];
+        assert_eq!(frame(&ctx, &mut c, down), None);
+        wait(&ctx, &mut c);
+        let repeat = vec![key_event(Key::Enter, true)];
+        assert_eq!(frame(&ctx, &mut c, repeat), None, "held Enter");
+        let up = vec![key_event(Key::Enter, false)];
+        assert_eq!(frame(&ctx, &mut c, up), None);
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), saved_then_loaded());
+
+        c.request(load_over_changes(false));
+        frame(&ctx, &mut c, vec![]);
+        wait(&ctx, &mut c);
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), discarded());
+
+        c.request(load_over_changes(true));
+        frame(&ctx, &mut c, vec![]);
+        assert_eq!(
+            frame(&ctx, &mut c, key(Key::Escape)),
+            Some(Answer::Cancelled)
+        );
+    }
+
+    /// Clicks along the dialog's button row, left to right, and returns the answers in the
+    /// order the buttons were hit (each hit answers, so the dialog is reopened).
+    fn buttons(ctx: &egui::Context, c: &mut Confirm, make: fn() -> Confirmation) -> Vec<Answer> {
+        c.request(make());
+        frame(ctx, c, vec![]);
+        frame(ctx, c, vec![]);
+        wait(ctx, c);
+        let dialog = c.dialog_rect.expect("dialog shown");
+        let y = dialog.bottom() - 8.0;
+        let mut hits = Vec::new();
+        for x in (dialog.left() as i32 + 2..dialog.right() as i32 - 2).step_by(4) {
+            if let Some(a) = frame(ctx, c, click(pos2(x as f32, y))) {
+                if hits.last() != Some(&a) {
+                    hits.push(a);
+                }
+                c.request(make());
+                frame(ctx, c, vec![]);
+                wait(ctx, c);
+            }
+        }
+        c.cancel();
+        hits
+    }
+
+    #[test]
+    fn three_buttons_in_order() {
+        let ctx = egui::Context::default();
+        let mut c = Confirm::default();
+        let all = [
+            saved_then_loaded().unwrap(),
+            discarded().unwrap(),
+            Answer::Cancelled,
+        ];
+        assert_eq!(buttons(&ctx, &mut c, || load_over_changes(true)), all);
+        // The unavailable choice is shown but cannot be clicked.
+        assert_eq!(buttons(&ctx, &mut c, || load_over_changes(false)), all[1..]);
     }
 }
