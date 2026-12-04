@@ -224,17 +224,16 @@ impl BarSeries {
             return 0;
         }
         let n = add.len();
-        let mut meta = Vec::with_capacity(n + self.meta.len());
+        let mut meta = Vec::with_capacity(n);
         let mut prev: Option<DateTime> = None;
         for b in &add {
             let m = self.make_meta(b.time, prev);
             prev = Some(m.local);
             meta.push(m);
         }
-        add.extend_from_slice(&self.bars);
-        meta.extend_from_slice(&self.meta);
-        self.bars = add;
-        self.meta = meta;
+        // In place: grows the existing buffers (no fresh copy of the whole series).
+        self.bars.splice(0..0, add);
+        self.meta.splice(0..0, meta);
         // The old first bar now has a predecessor: recompute its mark.
         self.refresh_mark(n);
         n
