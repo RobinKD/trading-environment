@@ -21,26 +21,45 @@ increments.
 The Rust toolchain is pinned in `rust-toolchain.toml` (currently 1.97.0 with rustfmt, clippy,
 rust-src and rust-analyzer). rustup reads that file automatically, and the Nix flake builds its
 toolchain from the same file, so both setups compile with the same compiler. To upgrade, change
-`channel` there and re-run the checks below. The minimum supported Rust version (`rust-version` in the
-workspace `Cargo.toml`) is 1.95, the floor of egui 0.38 and egui_dock 0.23; older compilers stop
-with a clear error.
+`channel` there and re-run the checks below. The minimum supported Rust version
+(`rust-version` in the workspace `Cargo.toml`) is 1.95, the floor of egui 0.38 and egui_dock
+0.23; older compilers stop with a clear error.
 
 ### Nix (any Linux distribution, NixOS included)
 
 `flake.nix` provides a development shell for `x86_64-linux` and `aarch64-linux` with the pinned
-Rust toolchain, `pkg-config`, the libraries eframe loads at run time (libGL, libxkbcommon,
-Wayland, libX11/Xcursor/Xrandr/Xi, exported through `LD_LIBRARY_PATH`), plus `cargo-audit`,
-`xvfb-run`, the `sqlite3` CLI and `nixfmt`. All inputs are pinned in `flake.lock`.
+Rust toolchain, `pkg-config`, `cargo-audit`, `xvfb-run`, the `sqlite3` CLI and `nixfmt`. All
+inputs are pinned in `flake.lock`.
 
 ```sh
 nix develop          # needs flakes enabled: experimental-features = nix-command flakes
 cargo run --release -p tenv-app -- --mock
 ```
 
+The app loads its window libraries (libGL, libxkbcommon, Wayland, libX11/Xcursor/Xrandr/Xi) at
+run time from Nix. The shell does **not** put them on `LD_LIBRARY_PATH` and sets no OpenGL
+variables, so host programs started from it (editors, the host's Xvfb or ImageMagick, ...) keep
+using the host's libraries; exporting Nix's libraries shell-wide made them fail with errors such
+as `GLIBC_ABI_DT_X86_64_PLT not found`. Instead the shell sets
+`CARGO_TARGET_<host triple>_RUNNER` to a small Nix-built wrapper, `tenv-run`: cargo starts every
+program it runs (`cargo run`, `cargo test`, `cargo bench`) through it, and `tenv-run` adds the
+libraries to `LD_LIBRARY_PATH` (after any entries already there, so nixGL's stay first), applies
+the OpenGL fallback described below, and `exec`s the program.
+
+A binary started directly from `target/` (`./target/release/trading-environment`) does not go
+through cargo and fails to find those libraries (e.g. `libxkbcommon-x11.so could not be
+loaded`). Use `cargo run`, `nix run`, or prefix the binary with the wrapper, which is on the
+shell's `PATH`:
+
+```sh
+tenv-run ./target/release/trading-environment --mock
+```
+
 With [direnv](https://direnv.net/) (and ideally nix-direnv), run `direnv allow` once in the
 repository; the shell then loads automatically when you `cd` into it (`.envrc` contains
 `use flake`). `direnv allow` lets the repository run code in your shell on every `cd`: it
-evaluates `flake.nix` and runs its `shellHook`. direnv asks again only when `.envrc` itself
+evaluates `flake.nix` and loads the environment it defines (and any `shellHook` it would
+contain). direnv asks again only when `.envrc` itself
 changes, not when `flake.nix` or `flake.lock` do, so review changes to those files after a
 `git pull` before entering the directory (or use `direnv deny` / plain `nix develop` instead).
 
@@ -58,19 +77,23 @@ Headless smoke test (no display needed): `xvfb-run -a cargo run -p tenv-app -- -
 
 OpenGL drivers: on NixOS the app uses the system driver (`/run/opengl-driver`, i.e.
 `hardware.graphics.enable`). On other distributions Nix programs cannot use the host's driver, so
-the dev shell and `nix run` fall back to Nix's Mesa (hardware rendering on Intel/AMD, software
-rendering via llvmpipe otherwise, e.g. with the proprietary NVIDIA driver). To use a different
+programs run through cargo / `tenv-run` in the dev shell and `nix run` fall back to Nix's Mesa
+(hardware rendering on Intel/AMD, software rendering via llvmpipe otherwise, e.g. with the
+proprietary NVIDIA driver). To use a different
 driver, run the app through [nixGL](https://github.com/nix-community/nixGL) or set
 `__EGL_VENDOR_LIBRARY_FILENAMES` yourself; the fallback then stays out of the way.
 
 **NVIDIA with the proprietary driver on a non-NixOS distribution** (the owner's setup): from
-the Nix shell or `nix run` the app renders on the CPU (llvmpipe), which gets slow with many charts.
-For GPU rendering, either wrap the command with nixGL's NVIDIA wrapper (it needs `--impure` to
+the Nix shell (`cargo run`) or `nix run` the app renders on the CPU (llvmpipe), which gets slow
+with many charts. For GPU rendering, either wrap the command with nixGL's NVIDIA wrapper (it needs `--impure` to
 detect the installed driver version):
 
 ```sh
 nix run --impure github:nix-community/nixGL#nixGLNvidia -- cargo run --release -p tenv-app -- --mock
 ```
+
+(nixGL sets the driver variables before cargo starts; `tenv-run` then leaves them alone and only
+appends the window libraries behind nixGL's `LD_LIBRARY_PATH` entries.)
 
 or build and run outside Nix with rustup and the system packages (see the Debian/Ubuntu section),
 which uses the host's NVIDIA driver directly.

@@ -41,7 +41,8 @@
       toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
       # Libraries eframe/winit/glow load at run time with dlopen (not linked), so they have to be
-      # findable through LD_LIBRARY_PATH (dev shell) or the binary's RUNPATH (package).
+      # findable through LD_LIBRARY_PATH (cargo runner in the dev shell) or the binary's RUNPATH
+      # (package).
       runtimeLibsFor =
         pkgs: with pkgs; [
           libGL
@@ -66,6 +67,26 @@
         fi
       '';
 
+      # Sets up the run-time environment for one program, then executes it: the libraries above on
+      # LD_LIBRARY_PATH plus the Mesa fallback. The dev shell uses it as cargo's target runner, so
+      # only the programs `cargo run` / `cargo test` start get Nix's libraries; the shell itself
+      # exports none of this, and host programs started from it (an editor, the host's Xvfb or
+      # ImageMagick, ...) keep loading the host's libraries and glibc. Existing LD_LIBRARY_PATH
+      # entries (e.g. from nixGL) stay first, and the fallback is skipped when nixGL or the user
+      # already chose drivers. On PATH as `tenv-run` for running a built binary directly:
+      #   tenv-run ./target/release/trading-environment --mock
+      runnerFor =
+        pkgs:
+        pkgs.writeShellScriptBin "tenv-run" ''
+          if [ "$#" -eq 0 ]; then
+            echo "usage: tenv-run PROGRAM [ARGS...]" >&2
+            exit 64
+          fi
+          export LD_LIBRARY_PATH=''${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${lib.makeLibraryPath (runtimeLibsFor pkgs)}
+          ${mesaFallbackFor pkgs}
+          exec "$@"
+        '';
+
       # Only the files cargo needs, so editing README.md or flake.nix does not rebuild the package.
       src = lib.fileset.toSource {
         root = ./.;
@@ -82,6 +103,11 @@
         pkgs:
         let
           runtimeLibs = runtimeLibsFor pkgs;
+          runner = runnerFor pkgs;
+          # e.g. CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
+          runnerVar = "CARGO_TARGET_${
+            lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.rust.rustcTarget)
+          }_RUNNER";
         in
         {
           default = pkgs.mkShell {
@@ -92,10 +118,11 @@
               pkgs.xvfb-run # headless smoke tests: xvfb-run -a cargo run -p tenv-app -- --mock
               pkgs.sqlite # sqlite3 CLI for inspecting the local database (rusqlite is bundled)
               pkgs.nixfmt
+              runner # tenv-run ./target/release/trading-environment --mock
             ];
             buildInputs = runtimeLibs;
-            LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
-            shellHook = mesaFallbackFor pkgs;
+            # No LD_LIBRARY_PATH / Mesa variables here (see runnerFor): cargo applies them per program.
+            env.${runnerVar} = lib.getExe runner;
           };
         }
       );
