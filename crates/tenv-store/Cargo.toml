@@ -17,3 +17,10 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bar_cache"
+harness = false

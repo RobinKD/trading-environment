@@ -2796,6 +2796,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "criterion",
  "eframe",
  "egui",
  "egui_dock",
@@ -2862,6 +2863,7 @@ dependencies = [
 name = "tenv-store"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "jiff",
  "rusqlite",
  "serde",

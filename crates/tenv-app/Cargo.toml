@@ -30,6 +30,11 @@ webbrowser.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+criterion.workspace = true
+
+[[bench]]
+name = "watchlist"
+harness = false
 
 [lints]
 workspace = true
