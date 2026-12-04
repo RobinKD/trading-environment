@@ -37,7 +37,10 @@ cargo run --release -p tenv-app -- --mock
 
 With [direnv](https://direnv.net/) (and ideally nix-direnv), run `direnv allow` once in the
 repository; the shell then loads automatically when you `cd` into it (`.envrc` contains
-`use flake`).
+`use flake`). `direnv allow` lets the repository run code in your shell on every `cd`: it
+evaluates `flake.nix` and runs its `shellHook`. direnv asks again only when `.envrc` itself
+changes, not when `flake.nix` or `flake.lock` do, so review changes to those files after a
+`git pull` before entering the directory (or use `direnv deny` / plain `nix develop` instead).
 
 Other flake outputs:
 
