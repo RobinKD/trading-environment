@@ -51,9 +51,12 @@ Other flake outputs:
 
 Headless smoke test (no display needed): `xvfb-run -a cargo run -p tenv-app -- --mock`.
 
-On a non-NixOS distribution the window needs the host's OpenGL driver; if it fails to create a
-GL context from inside `nix develop`, run the app with
-[nixGL](https://github.com/nix-community/nixGL) or use the apt setup below.
+OpenGL drivers: on NixOS the app uses the system driver (`/run/opengl-driver`, i.e.
+`hardware.graphics.enable`). On other distributions Nix programs cannot use the host's driver, so
+the dev shell and `nix run` fall back to Nix's Mesa (hardware rendering on Intel/AMD, software
+rendering via llvmpipe otherwise, e.g. with the proprietary NVIDIA driver). To use a different
+driver, run the app through [nixGL](https://github.com/nix-community/nixGL) or set
+`__EGL_VENDOR_LIBRARY_FILENAMES` yourself; the fallback then stays out of the way.
 
 Nix only changes how the app is built. The TWS side is unchanged: the API settings in `CLAUDE.md`
 (socket clients enabled, port 7497 paper / 7496 live, 127.0.0.1 trusted) apply as before.

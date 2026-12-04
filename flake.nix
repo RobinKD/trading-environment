@@ -53,6 +53,19 @@
           libxi
         ];
 
+      # nixpkgs' libGL (libglvnd) finds OpenGL drivers through /run/opengl-driver, which only
+      # NixOS provides. Elsewhere (Ubuntu, Fedora, Arch, ... with Nix installed) point it at Nix's
+      # Mesa instead: hardware rendering on Intel/AMD and other Mesa drivers, llvmpipe software
+      # rendering otherwise (e.g. proprietary NVIDIA, Xvfb). Skipped on NixOS and when the user has
+      # already chosen drivers (nixGL or a manual __EGL_VENDOR_LIBRARY_FILENAMES).
+      mesaFallbackFor = pkgs: ''
+        if [ ! -e /run/opengl-driver ] && [ -z "''${__EGL_VENDOR_LIBRARY_FILENAMES-}" ]; then
+          export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+          export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+          export LD_LIBRARY_PATH=${pkgs.mesa}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+        fi
+      '';
+
       # Only the files cargo needs, so editing README.md or flake.nix does not rebuild the package.
       src = lib.fileset.toSource {
         root = ./.;
@@ -82,6 +95,7 @@
             ];
             buildInputs = runtimeLibs;
             LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+            shellHook = mesaFallbackFor pkgs;
           };
         }
       );
@@ -108,12 +122,17 @@
             # Run the whole workspace's test suite (needs neither TWS nor a display).
             cargoTestFlags = [ "--workspace" ];
 
-            nativeBuildInputs = [ pkgs.pkg-config ];
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.makeWrapper
+            ];
             buildInputs = runtimeLibs;
 
-            # Make the dlopen'd libraries (GL, xkbcommon, Wayland, X11) findable without a wrapper.
+            # Make the dlopen'd libraries (GL, xkbcommon, Wayland, X11) findable through the
+            # binary's RUNPATH, and wrap it so it also gets OpenGL drivers outside NixOS.
             postFixup = ''
               patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/trading-environment
+              wrapProgram $out/bin/trading-environment --run ${lib.escapeShellArg (mesaFallbackFor pkgs)}
             '';
 
             meta = {
