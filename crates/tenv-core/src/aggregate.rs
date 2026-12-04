@@ -62,6 +62,13 @@
 //! - Finally the stamp is clamped to `[bucket.start, first data]`, so it always lies inside the
 //!   bucket and never after the data.
 //!
+//! So a day whose open IB delays (e.g. an afternoon open after a holiday) is stamped at the
+//! actual, later open; a day whose open IB moves earlier is stamped at that earlier open (still
+//! never after the data, and never before the template trading-day start, which bounds
+//! membership); a day with only an early close, or without override, is stamped at its normal
+//! session start even when its first data comes later in that session (a stock's first RTH bar
+//! at 11:00 is stamped 09:30, a CME future's first data at 02:00 CT the 17:00 CT evening open).
+//!
 //! Consequences: a week whose Monday is a holiday without data starts at Tuesday's session; a
 //! week (or month) whose data starts with CME's Sunday-evening session is stamped that Sunday
 //! 17:00 CT; data on a weekend or holiday starts its period at that day's trading-day start (a
@@ -2437,6 +2444,149 @@ mod tests {
         );
         // Extended mode stamps the trading-day start.
         assert_eq!(ext_stamp(&s, Timeframe::Day1, t), utc(2026, 6, 16, 8, 0, 0));
+    }
+
+    /// Asserts the daily and weekly stamps of first data `first` in both session modes, through
+    /// [`bar_time`], [`resample`] (of 1-minute bars) and the live [`BarAggregator`].
+    fn assert_long_stamps(
+        s: &SessionSchedule,
+        first: Timestamp,
+        extended: Timestamp,
+        regular: Timestamp,
+    ) {
+        let shared = Arc::new(s.clone());
+        // A second bar later in the same day must not change anything.
+        let bars = minute_bars(&[first, first + mins(60)]);
+        for (mode, want) in [
+            (SessionMode::Extended, extended),
+            (SessionMode::Regular, regular),
+        ] {
+            for tf in [Timeframe::Day1, Timeframe::Week1] {
+                let ctx = format!("{} {tf} {mode:?} {first}", s.name());
+                assert_eq!(bar_time(s, tf, mode, first), want, "{ctx}");
+                assert_eq!(stamps_of(s, &bars, tf, mode), vec![(want, 2.0)], "{ctx}");
+                let mut agg = BarAggregator::new(shared.clone(), tf, mode);
+                for b in &bars {
+                    agg.push_bar(b);
+                }
+                assert_eq!(agg.forming().map(|b| b.time), Some(want), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_open_override_day_is_stamped_at_the_actual_open() {
+        // Owner's rule: when IB delays a day's open (e.g. an afternoon open after a holiday),
+        // daily bars, and weekly bars whose first data is that day, are stamped at the actual
+        // (override) open, in both session modes.
+        // Stocks, Monday 2026-06-15 (EDT, UTC-4), opening at 13:00 ET instead of 04:00/09:30.
+        let mut stocks = SessionSchedule::us_equities();
+        stocks
+            .apply_ib_hours("20260615:1300-20260615:2000", "20260615:1300-20260615:1600")
+            .unwrap();
+        let open = utc(2026, 6, 15, 17, 0, 0);
+        assert_long_stamps(&stocks, open, open, open);
+        assert_long_stamps(&stocks, open + mins(5), open, open);
+        // CME, Monday 2026-06-15 (CDT, UTC-5), opening at 12:00 CT instead of Sunday 17:00 CT
+        // (RTH 08:30).
+        let mut cme = SessionSchedule::cme_equity_futures();
+        cme.apply_ib_hours("20260615:1200-20260615:1600", "20260615:1200-20260615:1500")
+            .unwrap();
+        let open = utc(2026, 6, 15, 17, 0, 0);
+        assert_long_stamps(&cme, open, open, open);
+        assert_long_stamps(&cme, open + mins(10), open, open);
+    }
+
+    #[test]
+    fn early_close_override_day_is_stamped_at_the_normal_start() {
+        // Black Friday 2026-11-27 (EST, UTC-5), RTH closes 13:00, extended hours 17:00: the open
+        // is unchanged, so the stamps are the normal 04:00 / 09:30 ET.
+        let stocks = stocks_with_early_close();
+        let (ext, rth) = (utc(2026, 11, 27, 9, 0, 0), utc(2026, 11, 27, 14, 30, 0));
+        // First data at 11:00 ET.
+        assert_long_stamps(&stocks, utc(2026, 11, 27, 16, 0, 0), ext, rth);
+        // First data at 13:30 ET, after the early RTH close: still the normal starts.
+        assert_long_stamps(&stocks, utc(2026, 11, 27, 18, 30, 0), ext, rth);
+        // CME, Friday 2026-11-27 (CST, UTC-6): normal Thursday 17:00 CT open, early close 12:15.
+        let mut cme = SessionSchedule::cme_equity_futures();
+        cme.apply_ib_hours("20261126:1700-20261127:1215", "20261127:0830-20261127:1215")
+            .unwrap();
+        let (ext, rth) = (utc(2026, 11, 26, 23, 0, 0), utc(2026, 11, 27, 14, 30, 0));
+        // First data at 10:00 CT.
+        assert_long_stamps(&cme, utc(2026, 11, 27, 16, 0, 0), ext, rth);
+        // Extended only: first data at 02:00 CT is still the Thursday-evening session.
+        assert_eq!(
+            ext_stamp(&cme, Timeframe::Day1, utc(2026, 11, 27, 8, 0, 0)),
+            ext
+        );
+    }
+
+    #[test]
+    fn regular_day_with_late_first_data_is_stamped_at_the_normal_start() {
+        // Stocks, Tuesday 2026-06-16 (EDT, UTC-4), first bar at 11:00 ET: 04:00 / 09:30 ET.
+        let stocks = SessionSchedule::us_equities();
+        assert_long_stamps(
+            &stocks,
+            utc(2026, 6, 16, 15, 0, 0),
+            utc(2026, 6, 16, 8, 0, 0),
+            utc(2026, 6, 16, 13, 30, 0),
+        );
+        // CME, Tuesday 2026-06-16 (CDT, UTC-5), first data at 11:00 CT: the Monday 17:00 CT
+        // session start (extended) and the 08:30 CT RTH open.
+        let cme = SessionSchedule::cme_equity_futures();
+        assert_long_stamps(
+            &cme,
+            utc(2026, 6, 16, 16, 0, 0),
+            utc(2026, 6, 15, 22, 0, 0),
+            utc(2026, 6, 16, 13, 30, 0),
+        );
+        // Extended, first data at 02:00 CT: also the Monday 17:00 CT session start.
+        for tf in [Timeframe::Day1, Timeframe::Week1] {
+            assert_eq!(
+                ext_stamp(&cme, tf, utc(2026, 6, 16, 7, 0, 0)),
+                utc(2026, 6, 15, 22, 0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn early_open_override_day_is_stamped_at_the_actual_open() {
+        // Stocks RTH opening at 09:00 ET instead of 09:30 on Wednesday 2026-06-17 (EDT).
+        let mut stocks = SessionSchedule::us_equities();
+        stocks
+            .apply_ib_hours("20260617:0400-20260617:2000", "20260617:0900-20260617:1600")
+            .unwrap();
+        let open = utc(2026, 6, 17, 13, 0, 0);
+        let rth_stamp_of =
+            |t| [Timeframe::Day1, Timeframe::Week1].map(|tf| rth_stamp(&stocks, tf, t));
+        assert_eq!(rth_stamp_of(open), [open; 2]);
+        assert_eq!(rth_stamp_of(open + mins(10)), [open; 2]);
+        // Pre-market data before the early open is not after its stamp.
+        let pre = open - mins(10);
+        assert_eq!(rth_stamp_of(pre), [pre; 2]);
+        // Extended: a template whose trading hours start at 07:00 ET, after the 04:00 day start,
+        // with IB opening at 05:00 ET on that date.
+        let mut tmpl = SessionSchedule::us_equities().template().clone();
+        tmpl.trading = vec![crate::session::LocalSpan::new(
+            crate::session::DayTime::new(0, 7, 0),
+            crate::session::DayTime::new(0, 20, 0),
+        )];
+        let mut late = SessionSchedule::new("late", tz("America/New_York"), tmpl).unwrap();
+        late.apply_ib_hours("20260617:0500-20260617:2000", "20260617:0930-20260617:1600")
+            .unwrap();
+        let open = utc(2026, 6, 17, 9, 0, 0);
+        for tf in [Timeframe::Day1, Timeframe::Week1] {
+            assert_eq!(ext_stamp(&late, tf, open), open);
+            assert_eq!(ext_stamp(&late, tf, open + mins(30)), open);
+        }
+        // Without the override the normal 07:00 open does not contain 05:30, so the stamp falls
+        // back to the 04:00 trading-day start.
+        let normal =
+            SessionSchedule::new("late", tz("America/New_York"), late.template().clone()).unwrap();
+        assert_eq!(
+            ext_stamp(&normal, Timeframe::Day1, open + mins(30)),
+            utc(2026, 6, 17, 8, 0, 0)
+        );
     }
 
     /// RTH-only 5s bars of `s` in `[from, to)`.
