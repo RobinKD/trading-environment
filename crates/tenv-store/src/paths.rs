@@ -61,7 +61,7 @@ pub fn data_dir(override_dir: Option<&Path>) -> Result<PathBuf, DataDirError> {
 }
 
 /// Creates `dir` (and its parents) if missing; new directories are owner-only (0700) on Unix.
-/// Fails if `dir` exists but is not a directory.
+/// Fails if `dir` exists but is not a directory, or (Unix) is writable by group or others.
 pub fn ensure_dir(dir: &Path) -> Result<()> {
     let io = |source| StoreError::Io {
         path: dir.to_owned(),
@@ -75,8 +75,22 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir).map_err(io)?;
-    if !fs::metadata(dir).map_err(io)?.is_dir() {
+    let meta = fs::metadata(dir).map_err(io)?;
+    if !meta.is_dir() {
         return Err(io(std::io::Error::other("not a directory")));
+    }
+    // A directory other users can write to lets them plant `tenv.db-wal` (which SQLite replays
+    // into the database on open) or swap the database file. New directories are 0700; only an
+    // existing (e.g. `--data-dir`) directory can fail this.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(io(std::io::Error::other(
+                "the directory is writable by other users; use a private directory \
+                 (chmod go-w) or another --data-dir",
+            )));
+        }
     }
     Ok(())
 }

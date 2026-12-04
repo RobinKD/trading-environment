@@ -150,7 +150,7 @@ Without `--mock` it prints a short notice and exits with status 2.
 | `--seed N` | Mock: seed of the generated prices (same seed, same data) |
 | `--speed X` | Mock: simulated seconds per real second |
 | `--always-open` | Mock: every instrument trades around the clock (UI work on weekends) |
-| `--data-dir DIR` | Directory of the database `tenv.db` (created if missing). Default: `$XDG_DATA_HOME/trading-environment`, else `~/.local/share/trading-environment` |
+| `--data-dir DIR` | Directory of the database `tenv.db` (created if missing; must not be writable by other users). Default: `$XDG_DATA_HOME/trading-environment`, else `~/.local/share/trading-environment` |
 
 Example: `cargo run --release -p tenv-app -- --mock --chart AAPL:5m --chart NQ:15m:line --chart ES:1h:ohlc`.
 

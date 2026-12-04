@@ -106,6 +106,26 @@ fn symlinked_database_is_refused() {
     assert!(!tmp.0.join("nowhere").exists());
 }
 
+/// Another user who can write into the data directory could plant `tenv.db-wal` (replayed into
+/// the database on open) or replace the database file, so such a directory is refused.
+#[cfg(unix)]
+#[test]
+fn data_dir_writable_by_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("shared");
+    ensure_dir(&tmp.0).unwrap();
+    for mode in [0o777, 0o1777, 0o770, 0o702] {
+        std::fs::set_permissions(&tmp.0, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(
+            matches!(ensure_dir(&tmp.0), Err(StoreError::Io { .. })),
+            "mode {mode:o} accepted"
+        );
+    }
+    // Readable by others is the owner's choice (the database file itself stays 0600).
+    std::fs::set_permissions(&tmp.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_dir(&tmp.0).unwrap();
+}
+
 #[test]
 fn newer_database_is_refused_and_left_alone() {
     let tmp = TempDir::new("newer");
