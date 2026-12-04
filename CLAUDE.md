@@ -40,7 +40,8 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Layout saving | Saved on app exit and on explicit Save / Save as; saved layouts can be loaded (and deleted); startup reopens the last one |
 | Symbol linking | TradingView-style: 5 colour groups + unlinked. A chart's symbol change follows to its group (timeframe stays per chart); a watchlist click loads into its group's charts, or into the last focused chart when the watchlist is unlinked |
 | Default watchlist | Seeded on first start, one list with theme sections: Market, Tech, Energy, Healthcare, Financials, Consumer staples, Crypto (ETF/stock proxies), Futures (continuous) |
-| Destructive actions | Anything that deletes or would overwrite/discard changes (watchlist rows/sections/lists, layouts, loading a layout over unsaved changes, Save as onto an existing name) asks for confirmation in a popup |
+| Destructive actions | Anything that deletes or would overwrite/discard changes (watchlist rows/sections/lists, layouts, loading a layout over unsaved changes, Save as onto an existing name) asks for confirmation in a popup. Closing a panel tab does not ask. The unsaved-changes popup offers "Save, then load", "Discard and load" and Cancel |
+| Unsaved layout changes | Only structural/settings changes count (panels, splits, timeframes, RTH, chart types, link colours, watchlist list and sort); chart symbol changes do not |
 | `--chart` sessions | Not saved on exit (they never overwrite the saved layout) |
 | Unlinked watchlist click | With no recently used chart, opens a new 1D chart |
 | Futures contract month | The user can pick the contract month (watchlist and chart); the suggested default is the month with the highest traded volume (increment 4, needs TWS contract details/volume). No Bitcoin futures in the default watchlist |
