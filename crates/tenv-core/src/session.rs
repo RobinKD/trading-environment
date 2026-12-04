@@ -114,7 +114,21 @@ pub enum SessionError {
     UnknownTimeZone(#[from] crate::time::UnknownTimeZone),
     #[error("time zone has no IANA name (fixed offsets and POSIX rules are not supported)")]
     NotIanaTimeZone,
+    #[error("schedule name is empty, too long or contains control characters")]
+    InvalidName,
+    #[error("too many day overrides (max {MAX_OVERRIDES})")]
+    TooManyOverrides,
+    #[error("invalid override for {date}: {reason}")]
+    InvalidOverride { date: Date, reason: &'static str },
 }
+
+/// Maximum length of a schedule name.
+pub const MAX_SCHEDULE_NAME_LEN: usize = 128;
+/// Maximum number of per-date overrides a deserialized schedule may carry (about 25 years of
+/// trading dates).
+pub const MAX_OVERRIDES: usize = 10_000;
+/// Maximum number of trading or regular spans of one override day.
+pub const MAX_OVERRIDE_SPANS: usize = 64;
 
 /// A local wall-clock time relative to a trading date: `day_offset` calendar days from the
 /// trading date (−1 = previous day, 0 = same day, 1 = next day) at `time`.
@@ -256,7 +270,12 @@ pub struct TradingDay {
 ///
 /// The time zone is an IANA zone (serialized as its name, e.g. `"America/New_York"`). Built-in
 /// schedules resolve it once at construction; hot paths never look zones up by name.
+///
+/// Deserialization validates the data like [`SessionSchedule::new`] does, plus the overrides
+/// (see [`SessionSchedule::validate`]), so a schedule loaded from storage or the network can
+/// never hold reversed, unsorted or absurdly long spans.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ScheduleRepr")]
 pub struct SessionSchedule {
     name: String,
     #[serde(with = "iana_tz")]
@@ -265,7 +284,97 @@ pub struct SessionSchedule {
     overrides: BTreeMap<Date, DayOverride>,
 }
 
+/// Unvalidated wire form of [`SessionSchedule`] (same field names, so the serialized format is
+/// unchanged).
+#[derive(Deserialize)]
+struct ScheduleRepr {
+    name: String,
+    #[serde(with = "iana_tz")]
+    timezone: TimeZone,
+    template: WeeklyTemplate,
+    overrides: BTreeMap<Date, DayOverride>,
+}
+
+impl TryFrom<ScheduleRepr> for SessionSchedule {
+    type Error = SessionError;
+
+    fn try_from(r: ScheduleRepr) -> Result<Self, SessionError> {
+        let s = SessionSchedule {
+            name: r.name,
+            timezone: r.timezone,
+            template: r.template,
+            overrides: r.overrides,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
 impl SessionSchedule {
+    /// Checks the whole schedule: the name, the template (as [`new`](Self::new) does), the time
+    /// zone and every override. Override dates must lie in the supported calendar range; their
+    /// spans must be non-empty, inside the supported time range, at most [`MAX_IB_SPAN_DAYS`]
+    /// long, start within a day of their trading date, and be sorted and non-overlapping.
+    ///
+    /// Deserialization runs this check; [`set_override`](Self::set_override) does not.
+    pub fn validate(&self) -> Result<(), SessionError> {
+        if self.name.trim().is_empty()
+            || self.name.len() > MAX_SCHEDULE_NAME_LEN
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(SessionError::InvalidName);
+        }
+        self.template.validate()?;
+        if self.timezone.iana_name().is_none() {
+            return Err(SessionError::NotIanaTimeZone);
+        }
+        if self.overrides.len() > MAX_OVERRIDES {
+            return Err(SessionError::TooManyOverrides);
+        }
+        let max_len = SignedDuration::from_hours(24 * MAX_IB_SPAN_DAYS);
+        for (date, day) in &self.overrides {
+            let bad = |reason| SessionError::InvalidOverride {
+                date: *date,
+                reason,
+            };
+            if !(IB_MIN_YEAR..=IB_MAX_YEAR).contains(&date.year()) {
+                return Err(bad("date outside the supported range"));
+            }
+            let DayOverride::Hours { trading, regular } = day else {
+                continue;
+            };
+            // Loose window around the trading date: IB intervals are filed under the trading
+            // date of their start, which may precede the template day start (early open).
+            let lo = self.day_start_utc(add_days(*date, -1));
+            let hi = self.day_start_utc(add_days(*date, 2));
+            for spans in [trading, regular] {
+                if spans.len() > MAX_OVERRIDE_SPANS {
+                    return Err(bad("too many spans"));
+                }
+                let mut prev_end: Option<Timestamp> = None;
+                for span in spans {
+                    if !(is_supported_time(span.start) && is_supported_time(span.end)) {
+                        return Err(bad("span outside the supported time range"));
+                    }
+                    if span.start >= span.end {
+                        return Err(bad("empty or reversed span"));
+                    }
+                    if span.end - span.start > max_len {
+                        return Err(bad("span too long"));
+                    }
+                    if span.start < lo || span.start >= hi {
+                        return Err(bad("span far from its trading date"));
+                    }
+                    if prev_end.is_some_and(|e| span.start < e) {
+                        return Err(bad("spans overlap or are not sorted"));
+                    }
+                    prev_end = Some(span.end);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Builds a schedule after validating the template. `timezone` must be an IANA zone (see
     /// [`crate::time::time_zone`]), so the schedule can be serialized by name.
     pub fn new(
@@ -572,8 +681,8 @@ impl SessionSchedule {
                 if acc.trading.is_empty() {
                     acc.trading = acc.regular.clone();
                 }
-                acc.trading.sort_by_key(|s| s.start);
-                acc.regular.sort_by_key(|s| s.start);
+                coalesce(&mut acc.trading);
+                coalesce(&mut acc.regular);
                 DayOverride::Hours {
                     trading: acc.trading,
                     regular: acc.regular,
@@ -787,6 +896,20 @@ fn gap_transition(
 }
 
 /// `local` read as UTC, saturating at jiff's timestamp limits (last-resort fallback).
+/// Sorts spans and merges overlapping ones, so overrides are always sorted and
+/// non-overlapping (what [`SessionSchedule::validate`] requires).
+fn coalesce(spans: &mut Vec<UtcSpan>) {
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut out: Vec<UtcSpan> = Vec::with_capacity(spans.len());
+    for s in spans.drain(..) {
+        match out.last_mut() {
+            Some(last) if s.start < last.end => last.end = last.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    *spans = out;
+}
+
 fn local_as_utc(local: DateTime) -> Timestamp {
     Offset::UTC
         .to_timestamp(local)
@@ -1361,6 +1484,115 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn deserialize_rejects_invalid_schedules() {
+        let mut s = SessionSchedule::us_equities();
+        s.apply_ib_hours("20261127:0400-20261127:1700", "20261127:0930-20261127:1300")
+            .unwrap();
+        let good = serde_json::to_value(&s).unwrap();
+        assert!(serde_json::from_value::<SessionSchedule>(good.clone()).is_ok());
+        let reject = |what: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut v = good.clone();
+            edit(&mut v);
+            assert!(
+                serde_json::from_value::<SessionSchedule>(v).is_err(),
+                "{what} accepted"
+            );
+        };
+        let span = |a: &str, b: &str| serde_json::json!({ "start": a, "end": b });
+        let hours = |trading: serde_json::Value| serde_json::json!({ "Hours": { "trading": trading, "regular": [] } });
+        reject("empty name", &|v| v["name"] = "".into());
+        reject("control char in name", &|v| v["name"] = "a\u{7}b".into());
+        reject("long name", &|v| v["name"] = "x".repeat(200).into());
+        reject("bad template day start", &|v| {
+            v["template"]["day_start"]["day_offset"] = 3.into();
+        });
+        reject("reversed template span", &|v| {
+            v["template"]["regular"][0]["start"]["time"] = "17:00:00".into();
+        });
+        reject("no trading weekday", &|v| {
+            v["template"]["trading_weekdays"] =
+                serde_json::json!([false, false, false, false, false, false, false]);
+        });
+        reject("reversed override span", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([span(
+                "2026-11-27T22:00:00Z",
+                "2026-11-27T09:00:00Z"
+            )]));
+        });
+        reject("overlapping override spans", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([
+                span("2026-11-27T09:00:00Z", "2026-11-27T15:00:00Z"),
+                span("2026-11-27T14:00:00Z", "2026-11-27T22:00:00Z"),
+            ]));
+        });
+        reject("unsorted override spans", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([
+                span("2026-11-27T16:00:00Z", "2026-11-27T22:00:00Z"),
+                span("2026-11-27T09:00:00Z", "2026-11-27T10:00:00Z"),
+            ]));
+        });
+        reject("century-long span", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([span(
+                "2026-11-27T09:00:00Z",
+                "2126-11-27T09:00:00Z"
+            )]));
+        });
+        reject("span far from its date", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([span(
+                "2026-06-01T09:00:00Z",
+                "2026-06-01T10:00:00Z"
+            )]));
+        });
+        reject("unsupported time", &|v| {
+            v["overrides"]["2026-11-27"] = hours(serde_json::json!([span(
+                "2500-01-01T09:00:00Z",
+                "2500-01-01T10:00:00Z"
+            )]));
+        });
+        reject("override date out of range", &|v| {
+            v["overrides"]["2999-01-01"] = "Closed".into();
+        });
+        reject("too many overrides", &|v| {
+            let mut map = serde_json::Map::new();
+            let mut d = date(1990, 1, 1);
+            for _ in 0..=MAX_OVERRIDES {
+                map.insert(d.to_string(), "Closed".into());
+                d = d.tomorrow().unwrap();
+            }
+            v["overrides"] = serde_json::Value::Object(map);
+        });
+        // Touching spans and empty "open" days are fine.
+        let mut v = good.clone();
+        v["overrides"]["2026-11-27"] = hours(serde_json::json!([
+            span("2026-11-27T09:00:00Z", "2026-11-27T14:00:00Z"),
+            span("2026-11-27T14:00:00Z", "2026-11-27T22:00:00Z"),
+        ]));
+        v["overrides"]["2026-11-28"] = hours(serde_json::json!([]));
+        assert!(serde_json::from_value::<SessionSchedule>(v).is_ok());
+    }
+
+    #[test]
+    fn ib_hours_with_overlapping_entries_are_merged() {
+        let mut s = SessionSchedule::us_equities();
+        s.apply_ib_hours(
+            "20261127:0400-20261127:1200;20261127:1100-20261127:1700",
+            "20261127:0930-20261127:1300",
+        )
+        .unwrap();
+        match s.overrides().get(&date(2026, 11, 27)) {
+            Some(DayOverride::Hours { trading, .. }) => {
+                assert_eq!(trading.len(), 1);
+                assert_eq!(trading[0].start, utc(2026, 11, 27, 9, 0));
+                assert_eq!(trading[0].end, utc(2026, 11, 27, 22, 0));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(s.validate().is_ok());
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<SessionSchedule>(&json).unwrap(), s);
     }
 
     #[test]
