@@ -35,6 +35,11 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Renderer | eframe with glow only for now; no wgpu fallback |
 | Initial history sizes | 1m 5 D, 5m 20 D, 15m 2 M, 1h 6 M, 1D 2 Y, 1W 10 Y, 1M 30 Y; revisit with TWS pacing |
 | Chart interaction | Double-click resets the view. Increment 5: crosshair time label must not hide the axis label; zoom-out must not open empty space past the last bar; add a 10s timeframe as the smallest (built from 5s real-time bars) |
+| Bar cache and `--mock` | No bar caching with `--mock`; watchlists, layouts and settings are still persisted |
+| Data location | `$XDG_DATA_HOME/trading-environment/tenv.db` (fallback `~/.local/share/...`), overridable with `--data-dir` |
+| Layout saving | Saved on app exit and on explicit Save / Save as; saved layouts can be loaded (and deleted); startup reopens the last one |
+| Symbol linking | TradingView-style: 5 colour groups + unlinked. A chart's symbol change follows to its group (timeframe stays per chart); a watchlist click loads into its group's charts, or into the last focused chart when the watchlist is unlinked |
+| Default watchlist | Seeded on first start, one list with theme sections: Market, Tech, Energy, Healthcare, Financials, Consumer staples, Crypto (ETF/stock proxies), Futures (continuous) |
 
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
