@@ -399,77 +399,86 @@ impl TradingApp {
             Some(n) => format!("Layout: {n}"),
             None => "Layout: (unsaved)".to_owned(),
         };
-        ui.menu_button(title, |ui| {
-            if ui
-                .add_enabled(self.layout_name.is_some(), egui::Button::new("Save layout"))
-                .clicked()
-            {
-                let r = self.save_layout().map(|n| format!("Layout `{n}` saved"));
-                self.report(r);
-                ui.close();
-            }
-            ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.save_as)
-                        .hint_text("Name")
-                        .desired_width(120.0)
-                        .char_limit(tenv_store::MAX_NAME_LEN),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Save as").clicked() || enter) && !self.save_as.trim().is_empty() {
-                    let name = self.save_as.trim().to_owned();
-                    let outcome = self.request_save_layout_as(&name);
-                    if !matches!(outcome, Some(Err(_))) {
-                        self.save_as.clear();
+        // egui menus close on any click inside by default, which made the "Save as" field
+        // impossible to click into; every action below closes the menu itself.
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(title)
+            .config(config)
+            .ui(ui, |ui| {
+                if ui
+                    .add_enabled(self.layout_name.is_some(), egui::Button::new("Save layout"))
+                    .clicked()
+                {
+                    let r = self.save_layout().map(|n| format!("Layout `{n}` saved"));
+                    self.report(r);
+                    ui.close();
+                }
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.save_as)
+                            .hint_text("Name")
+                            .desired_width(120.0)
+                            .char_limit(tenv_store::MAX_NAME_LEN),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Save as").clicked() || enter) && !self.save_as.trim().is_empty()
+                    {
+                        let name = self.save_as.trim().to_owned();
+                        let outcome = self.request_save_layout_as(&name);
+                        if !matches!(outcome, Some(Err(_))) {
+                            self.save_as.clear();
+                        }
+                        self.report_outcome(outcome);
+                        ui.close();
                     }
+                });
+                // Captured only while the menu is open.
+                if self.layout_has_changes() {
+                    ui.label(RichText::new("Unsaved changes").weak().italics());
+                }
+                ui.separator();
+                let layouts = match self.store.layouts() {
+                    Ok(l) => l,
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(e.to_string()).color(Color32::from_rgb(239, 83, 80)),
+                        );
+                        Vec::new()
+                    }
+                };
+                if layouts.is_empty() {
+                    ui.label(RichText::new("No saved layouts").weak());
+                }
+                let mut load = None;
+                let mut delete = None;
+                for l in &layouts {
+                    let current = self.layout_name.as_deref() == Some(l.name.as_str());
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(current, l.name.as_str()).clicked() {
+                            load = Some(l.name.clone());
+                        }
+                        if ui
+                            .add_enabled(!current, egui::Button::new("x").small())
+                            .on_hover_text("Delete this layout")
+                            .on_disabled_hover_text("The open layout cannot be deleted")
+                            .clicked()
+                        {
+                            delete = Some(l.name.clone());
+                        }
+                    });
+                }
+                if let Some(name) = load {
+                    let outcome = self.request_load_layout(&name);
+                    self.report_outcome(outcome);
+                    ui.close();
+                }
+                if let Some(name) = delete {
+                    let outcome = self.request_delete_layout(&name);
                     self.report_outcome(outcome);
                     ui.close();
                 }
             });
-            // Captured only while the menu is open.
-            if self.layout_has_changes() {
-                ui.label(RichText::new("Unsaved changes").weak().italics());
-            }
-            ui.separator();
-            let layouts = match self.store.layouts() {
-                Ok(l) => l,
-                Err(e) => {
-                    ui.label(RichText::new(e.to_string()).color(Color32::from_rgb(239, 83, 80)));
-                    Vec::new()
-                }
-            };
-            if layouts.is_empty() {
-                ui.label(RichText::new("No saved layouts").weak());
-            }
-            let mut load = None;
-            let mut delete = None;
-            for l in &layouts {
-                let current = self.layout_name.as_deref() == Some(l.name.as_str());
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(current, l.name.as_str()).clicked() {
-                        load = Some(l.name.clone());
-                    }
-                    if ui
-                        .add_enabled(!current, egui::Button::new("x").small())
-                        .on_hover_text("Delete this layout")
-                        .on_disabled_hover_text("The open layout cannot be deleted")
-                        .clicked()
-                    {
-                        delete = Some(l.name.clone());
-                    }
-                });
-            }
-            if let Some(name) = load {
-                let outcome = self.request_load_layout(&name);
-                self.report_outcome(outcome);
-                ui.close();
-            }
-            if let Some(name) = delete {
-                let outcome = self.request_delete_layout(&name);
-                self.report_outcome(outcome);
-                ui.close();
-            }
-        });
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
