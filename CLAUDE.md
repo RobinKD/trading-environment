@@ -16,6 +16,31 @@ The owner runs it on **Linux with TWS** (paper port 7497, live 7496). Crates use
 | News | IBKR API news + configurable free RSS feeds |
 | First milestone | Charts + watchlist (M1) |
 
+## Owner decisions log
+Decisions taken during the work, binding like the table above. Add new ones here.
+
+| Topic | Decision |
+|---|---|
+| Instruments (M1) | US stocks/ETFs (SMART), futures (FUT + continuous CONTFUT for charts), indices. Options in M2; no forex yet |
+| Market data type | Request real-time; if not entitled, fall back to delayed automatically and show a "Delayed" badge |
+| Line counting | Real-time-bar and quote subscriptions both count against the 100-line limit (verify on the owner's account in increment 4) |
+| Date/time library | `jiff` 1.x (chrono/chrono-tz are unmaintained, RUSTSEC-2026-0543/0555). System tzdb on Linux, bundled tzdb as fallback |
+| Indicator conventions | StockCharts conventions: EMA/MACD seeded with the SMA of the first N values; RSI on a flat window = 50 |
+| Intraday bar alignment | Extended-hours series: local clock grid (1h = 09:00, 10:00, ...). RTH-only series: first bar starts at the RTH open (09:30-10:00), like IB with useRTH=1 |
+| Day/week/month stamps | Membership by trading date (CME Sunday-evening session belongs to the following week). Stamp = start of the session containing the period's first data (CME week: Sun 18:00 ET; stock day: 04:00 ext / 09:30 RTH). Weekend/holiday data starts its period. Intraday bars stay on the clock grid |
+
+## Status and next steps
+Increment plan for M1 (each through the full multi-agent workflow):
+1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
+2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app). 2c data-driven day/week/month stamps.
+3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking.
+4. tenv-ib (ibapi 5.x): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
+5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line).
+
+To verify on the owner's machine with TWS (increment 4): how IB stamps `1 W` / `1 M` bars around holidays (e.g. Presidents' Day); whether real-time bars count against the line limit; CME regular-hours times once `tradingHours`/`liquidHours` are loaded.
+
+Session setup: a fresh cloud container needs the eframe system libraries and Xvfb (see README) and `cargo install --locked cargo-audit`.
+
 ## Workspace layout
 
 ```
