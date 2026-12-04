@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use jiff::Timestamp;
 use tenv_core::{Bar, ContractRef, Timeframe};
-use tenv_store::{SeriesKey, Store, TimeRange};
+use tenv_store::{SeriesKey, Store, TimeRange, WatchlistItem};
 
 /// A fresh directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -164,5 +164,38 @@ fn open(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, put, get, open);
+fn watchlist(c: &mut Criterion) {
+    let mut g = c.benchmark_group("store");
+    g.sample_size(20);
+    let dir = TempDir::new("wl");
+    let mut store = Store::open(&dir.db()).unwrap();
+    let id = store.create_watchlist("Big").unwrap();
+    let items: Vec<WatchlistItem> = (0..499)
+        .map(|i| WatchlistItem::Symbol(ContractRef::stock(format!("S{i:04}"), "NASDAQ")))
+        .collect();
+    store.add_items(id, &items, None).unwrap();
+    g.bench_function("watchlist_read_499", |b| {
+        b.iter(|| store.watchlist(black_box(id)).unwrap())
+    });
+    let mut n = 0;
+    g.bench_function("watchlist_add_remove_at_top_499", |b| {
+        b.iter(|| {
+            n += 1;
+            let item = WatchlistItem::Symbol(ContractRef::stock(format!("X{n}"), "NASDAQ"));
+            let new = store.add_item(id, &item, Some(0)).unwrap();
+            store.remove_item(new).unwrap();
+        })
+    });
+    let first = store.watchlist(id).unwrap().unwrap().entries[0].id;
+    let mut down = true;
+    g.bench_function("watchlist_move_499", |b| {
+        b.iter(|| {
+            store.move_item(first, if down { 1 } else { 0 }).unwrap();
+            down = !down;
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(benches, put, get, open, watchlist);
 criterion_main!(benches);
