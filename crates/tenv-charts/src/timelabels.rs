@@ -112,8 +112,15 @@ pub struct TimeLabel {
 /// pixels, preferring more significant marks. A boundary that does not fit also keeps less
 /// significant labels away from its position, so e.g. a weekly chart never shows a stray day
 /// number where a month label was left out. `marks(i)` gives the mark of bar `i`, `x(i)` its
-/// screen position. The result (sorted by x) is written into `out`, which is cleared first and
-/// can be reused across frames to avoid allocation.
+/// screen position, which must increase with `i` (as bar positions do). The result (sorted by
+/// x) is written into `out`, which is cleared first and can be reused across frames to avoid
+/// allocation.
+///
+/// Cost is O(levels * (n + k)) for `n` bars and `k` boundaries of the more significant
+/// levels: candidates of each level are visited in x order and checked against their nearest
+/// neighbours among the levels already placed (found with a cursor that only moves right), then
+/// merged in; suppressed candidates of the least
+/// significant level block nothing and are never stored.
 pub fn select_labels(
     range: std::ops::RangeInclusive<usize>,
     min_spacing: f32,
@@ -125,33 +132,44 @@ pub fn select_labels(
     if range.is_empty() {
         return;
     }
+    let last_level = TimeMark::LABELLED[TimeMark::LABELLED.len() - 1];
     for level in TimeMark::LABELLED {
+        // `out[..placed]`: entries of more significant levels, sorted by x. Every one of them
+        // blocks this level (shown labels and suppressed boundaries alike).
+        let placed = out.len();
+        // Within a level, only a shown label of the same level blocks; candidates come in
+        // increasing x, so the last one shown is the only one that can be in range.
+        let mut last_shown: Option<f32> = None;
+        // First entry of `out[..placed]` with `x >= xi`; only moves right as `xi` grows.
+        let mut pos = 0;
         for i in range.clone() {
             if marks(i) != level {
                 continue;
             }
             let xi = x(i);
-            let pos = out.partition_point(|l| l.x < xi);
-            // Shown labels and suppressed boundaries of more significant levels block.
-            let blocks = |l: &TimeLabel| l.shown || l.mark > level;
-            let left_ok = out[..pos]
-                .iter()
-                .rev()
-                .take_while(|l| xi - l.x < min_spacing)
-                .all(|l| !blocks(l));
-            let right_ok = out[pos..]
-                .iter()
-                .take_while(|l| l.x - xi < min_spacing)
-                .all(|l| !blocks(l));
-            out.insert(
-                pos,
-                TimeLabel {
-                    index: i,
-                    mark: level,
-                    x: xi,
-                    shown: left_ok && right_ok,
-                },
-            );
+            let higher = &out[..placed];
+            while pos < placed && higher[pos].x < xi {
+                pos += 1;
+            }
+            let left_ok = pos == 0 || xi - higher[pos - 1].x >= min_spacing;
+            let right_ok = higher.get(pos).is_none_or(|l| l.x - xi >= min_spacing);
+            let same_ok = last_shown.is_none_or(|lx| xi - lx >= min_spacing);
+            let shown = left_ok && right_ok && same_ok;
+            if shown {
+                last_shown = Some(xi);
+            } else if level == last_level {
+                continue;
+            }
+            out.push(TimeLabel {
+                index: i,
+                mark: level,
+                x: xi,
+                shown,
+            });
+        }
+        if out.len() > placed && placed > 0 {
+            // Two sorted runs: the stable sort merges them in linear time.
+            out.sort_by(|a, b| a.x.total_cmp(&b.x));
         }
     }
     out.retain(|l| l.shown);
@@ -326,6 +344,110 @@ mod tests {
         let idx: Vec<usize> = out.iter().map(|l| l.index).collect();
         assert_eq!(idx, vec![0, 8, 16]);
         assert!(out.iter().all(|l| l.mark == TimeMark::Month));
+    }
+
+    /// The original insertion-based selection, kept as the reference for the faster one.
+    fn select_labels_reference(
+        range: std::ops::RangeInclusive<usize>,
+        min_spacing: f32,
+        marks: impl Fn(usize) -> TimeMark,
+        x: impl Fn(usize) -> f32,
+        out: &mut Vec<TimeLabel>,
+    ) {
+        out.clear();
+        if range.is_empty() {
+            return;
+        }
+        for level in TimeMark::LABELLED {
+            for i in range.clone() {
+                if marks(i) != level {
+                    continue;
+                }
+                let xi = x(i);
+                let pos = out.partition_point(|l| l.x < xi);
+                let blocks = |l: &TimeLabel| l.shown || l.mark > level;
+                let left_ok = out[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|l| xi - l.x < min_spacing)
+                    .all(|l| !blocks(l));
+                let right_ok = out[pos..]
+                    .iter()
+                    .take_while(|l| l.x - xi < min_spacing)
+                    .all(|l| !blocks(l));
+                out.insert(
+                    pos,
+                    TimeLabel {
+                        index: i,
+                        mark: level,
+                        x: xi,
+                        shown: left_ok && right_ok,
+                    },
+                );
+            }
+        }
+        out.retain(|l| l.shown);
+    }
+
+    #[test]
+    fn selection_matches_reference_implementation() {
+        // Pseudo-random marks (xorshift), several spacings and bar widths, including real
+        // minute-bar marks over two days.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let all = [
+            TimeMark::None,
+            TimeMark::Minute,
+            TimeMark::Min5,
+            TimeMark::Min15,
+            TimeMark::Min30,
+            TimeMark::Hour,
+            TimeMark::Hour6,
+            TimeMark::Day,
+            TimeMark::Month,
+            TimeMark::Year,
+        ];
+        let mut cases: Vec<Vec<TimeMark>> = Vec::new();
+        for n in [1usize, 2, 7, 50, 400, 3000] {
+            // Skewed towards insignificant marks, like real data.
+            cases.push(
+                (0..n)
+                    .map(|_| all[(rnd() % 1000).trailing_zeros().min(9) as usize])
+                    .collect(),
+            );
+            cases.push((0..n).map(|_| all[(rnd() % 10) as usize]).collect());
+        }
+        let mut prev = None;
+        let mut minute_marks = Vec::new();
+        for k in 0..2880 {
+            let cur = dt(2026, 2, 27, 0, 0) + jiff::SignedDuration::from_mins(k);
+            minute_marks.push(TimeMark::between(prev, cur));
+            prev = Some(cur);
+        }
+        cases.push(minute_marks);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for marks in &cases {
+            let n = marks.len();
+            for (spacing, width) in [
+                (72.0, 0.5),
+                (72.0, 3.0),
+                (72.0, 10.0),
+                (5.0, 1.0),
+                (300.0, 0.7),
+            ] {
+                let x = |i: usize| 10.0 + i as f32 * width;
+                for range in [0..=n - 1, n / 3..=n - 1] {
+                    select_labels(range.clone(), spacing, |i| marks[i], x, &mut a);
+                    select_labels_reference(range, spacing, |i| marks[i], x, &mut b);
+                    assert_eq!(a, b, "n={n} spacing={spacing} width={width}");
+                }
+            }
+        }
     }
 
     #[test]
