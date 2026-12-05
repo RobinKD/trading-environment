@@ -38,8 +38,16 @@ pub fn mask_account_ids(text: &str) -> Cow<'_, str> {
     let mut last = 0;
     let mut start = None;
     let mut iter = text.char_indices().peekable();
+    // The character after a backslash belongs to an escape sequence of `Debug`-formatted
+    // strings (`ibapi` logs raw messages as `"1\0DU1234567\0"`), not to the following word.
+    let mut escaped = false;
     while let Some((i, c)) = iter.next() {
-        let word = is_word_char(c);
+        let word = if std::mem::take(&mut escaped) {
+            false
+        } else {
+            escaped = c == '\\';
+            is_word_char(c)
+        };
         match (start, word) {
             (None, true) => start = Some(i),
             (Some(s), false) => {
@@ -128,6 +136,22 @@ mod tests {
             assert!(matches!(mask_account_ids(keep), Cow::Borrowed(_)));
         }
         assert_eq!(mask_account_ids("ü DU12345 ü"), "ü DU***** ü");
+    }
+
+    #[test]
+    fn masks_account_ids_in_debug_formatted_messages() {
+        // `ibapi` logs incoming text messages as `debug!("<- {raw:?}")`: fields are separated
+        // by NULs, which `Debug` writes as `\0`, so an id directly follows a `0`.
+        let managed_accounts = format!("<- {:?}", "1\0DU1234567,DU7654321\0");
+        assert_eq!(managed_accounts, r#"<- "1\0DU1234567,DU7654321\0""#);
+        assert_eq!(
+            mask_account_ids(&managed_accounts),
+            r#"<- "1\0DU*****,DU*****\0""#
+        );
+        assert_eq!(
+            mask_account_ids(r#""U7654321\nF12345\tI123456\u{1}DU12345\\DF12345""#),
+            r#""U*****\nF*****\tI*****\u{1}DU*****\\DF*****""#
+        );
     }
 
     #[test]
