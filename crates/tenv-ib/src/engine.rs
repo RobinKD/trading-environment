@@ -400,6 +400,9 @@ struct Line {
     /// Trade sizes are real (not for indices).
     with_size: bool,
     warned_future: bool,
+    /// For a quote line: the key of the bar line on the same contract, which real-time trades
+    /// also update (kept so the per-tick lookup needs no key copy).
+    bars_twin: Option<Arc<LineKey>>,
 }
 
 impl Line {
@@ -565,7 +568,8 @@ pub struct Engine {
     preference: MarketDataType,
     registry: SubscriptionRegistry<(RequestId, DataKind), LineKey, ()>,
     lines: HashMap<LineKey, Line>,
-    line_ids: HashMap<u64, LineKey>,
+    /// Line keys by line id (shared, so per-message lookups copy no key).
+    line_ids: HashMap<u64, Arc<LineKey>>,
     next_line: u64,
     subs: HashMap<RequestId, Sub>,
     histories: HashMap<RequestId, JoinHandle<()>>,
@@ -1273,6 +1277,12 @@ impl Engine {
             DataKind::RealTimeBars => tokio::spawn(worker.run_bars(c, key.contract.clone())),
         };
         let with_size = contract.sec_type != SecType::Index;
+        let bars_twin = (key.kind == DataKind::Quotes).then(|| {
+            Arc::new(LineKey {
+                contract: key.contract.clone(),
+                kind: DataKind::RealTimeBars,
+            })
+        });
         self.lines.insert(
             key.clone(),
             Line {
@@ -1286,9 +1296,10 @@ impl Engine {
                 dirty: false,
                 with_size,
                 warned_future: false,
+                bars_twin,
             },
         );
-        self.line_ids.insert(id, key);
+        self.line_ids.insert(id, Arc::new(key));
     }
 
     fn close_line(&mut self, key: &LineKey) {
@@ -1577,6 +1588,7 @@ impl Engine {
         let data_now = line.data_now(now);
         let effective = line.mdt.effective();
         let source = line.source;
+        let bars_twin = line.bars_twin.clone();
         if let Some(t) = mdt_change {
             self.emit_mdt(key, t);
         }
@@ -1592,13 +1604,12 @@ impl Engine {
             DataKind::Quotes if effective == Some(MarketDataType::RealTime) => {
                 // Real-time trades update charts on the same contract between 5-second bars
                 // (provisionally, without volume: the 5-second bar replaces them).
-                let bars_key = LineKey {
-                    contract: key.contract.clone(),
-                    kind: DataKind::RealTimeBars,
+                let Some(bars_key) = bars_twin else {
+                    return;
                 };
                 if self
                     .lines
-                    .get(&bars_key)
+                    .get(&*bars_key)
                     .is_some_and(|l| l.source == Some(Source::RtBars))
                 {
                     self.feed_bars(&bars_key, LiveInput::Tick(now, price, 0.0));

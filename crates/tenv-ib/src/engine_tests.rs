@@ -902,6 +902,70 @@ async fn live_bars_from_real_time_bars_with_seed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn real_time_trades_on_a_quote_line_update_the_chart() {
+    let f = fake();
+    let (mut h, _t) = start(&f, options());
+    connect(&mut h).await;
+    // The quote line opens before the bar line on the same contract.
+    let quotes = h.next_request_id();
+    h.send(Command::SubscribeQuotes {
+        req_id: quotes,
+        contract: aapl(),
+    })
+    .unwrap();
+    expect(&mut h, |e| *e == usage(1)).await;
+    let bars = h.next_request_id();
+    h.send(Command::SubscribeBars {
+        req_id: bars,
+        contract: aapl(),
+        timeframe: Timeframe::Min1,
+        regular_hours_only: false,
+    })
+    .unwrap();
+    expect(&mut h, |e| *e == usage(2)).await;
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    let md = f.md_feed("AAPL");
+    for t in [
+        QuoteTick::MarketDataType(MarketDataType::RealTime),
+        QuoteTick::Price {
+            field: PriceField::Last,
+            price: 103.5,
+            size: Some(5.0),
+            delayed: false,
+        },
+    ] {
+        md.send(Ok(StreamEvent::Data(t))).unwrap();
+    }
+    let events = collect(&mut h, 1).await;
+    let forming = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Bars { req_id, update } if *req_id == bars => update.forming,
+            _ => None,
+        })
+        .expect("a bar update from the quote line's trade");
+    assert_eq!(forming.close, 103.5);
+    // Provisional: without volume (the 5-second bar brings it).
+    assert_eq!(forming.volume, 0.0);
+    // Once the bar line is gone, trades on the quote line update nothing.
+    h.send(Command::UnsubscribeBars { req_id: bars }).unwrap();
+    expect(&mut h, |e| *e == usage(1)).await;
+    md.send(Ok(StreamEvent::Data(QuoteTick::Price {
+        field: PriceField::Last,
+        price: 104.0,
+        size: Some(1.0),
+        delayed: false,
+    })))
+    .unwrap();
+    let events = collect(&mut h, 1).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Bars { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn futures_without_real_time_bars_use_delayed_ticks() {
     let f = fake();
     f.state().rt_refused.insert("ES".into());
