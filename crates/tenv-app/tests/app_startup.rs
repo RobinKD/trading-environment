@@ -169,6 +169,16 @@ fn layout_actions_that_lose_data_ask_first() {
         pending(&app).map(|p| p.1),
         Some("The layout Default has unsaved changes. Discard them and reload Default?".to_owned())
     );
+    // A reload is usually a revert: Enter goes to "Discard and reload", not "Save, then load".
+    let c = app.pending_confirmation().expect("reload asks");
+    assert_eq!(c.confirm_label, "Discard and reload");
+    assert_eq!(c.preferred.as_ref().map(|p| p.default), Some(false));
+    app.cancel_pending();
+    // Loading another layout keeps Enter on "Save, then load".
+    assert_eq!(app.request_load_layout("Swing"), None);
+    let c = app.pending_confirmation().expect("load asks");
+    assert_eq!(c.confirm_label, "Discard and load");
+    assert_eq!(c.preferred.as_ref().map(|p| p.default), Some(true));
     app.cancel_pending();
     assert_eq!(app.request_load_layout("Swing"), None);
     assert_eq!(

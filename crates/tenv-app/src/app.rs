@@ -295,6 +295,9 @@ impl TradingApp {
     /// (only offered when the layout has a name) or "Discard and load".
     pub fn request_load_layout(&mut self, name: &str) -> Outcome {
         if self.layout_has_changes() {
+            // Re-loading the open layout is usually a revert: Enter then discards (owner
+            // decision); loading another layout defaults to "Save, then load".
+            let reload = self.layout_name.as_deref() == Some(name);
             let message = match self.layout_name.as_deref() {
                 Some(current) if current == name => format!(
                     "The layout {name} has unsaved changes. Discard them and reload {name}?"
@@ -314,6 +317,7 @@ impl TradingApp {
                     },
                     label: "Save, then load",
                     unavailable: None,
+                    default: !reload,
                 },
                 None => Choice {
                     action: PendingAction::LoadLayout {
@@ -325,6 +329,7 @@ impl TradingApp {
                          Use Layout > Save as first to keep it."
                             .to_owned(),
                     ),
+                    default: true,
                 },
             };
             self.confirm.request(
@@ -334,7 +339,11 @@ impl TradingApp {
                     },
                     "Unsaved layout changes",
                     message,
-                    "Discard and load",
+                    if reload {
+                        "Discard and reload"
+                    } else {
+                        "Discard and load"
+                    },
                 )
                 .with_preferred(save),
             );

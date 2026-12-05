@@ -220,7 +220,9 @@ link group, watchlist and sort order:
   chart's symbol (typing, linking, a watchlist click) is not one; the symbols are still saved.
 - Opening a layout over unsaved changes offers "Save, then load" (the default: saves the open
   layout under its name first, and loads nothing if that fails), "Discard and load" and
-  "Cancel". A session without a name (`--chart`) cannot "Save, then load"; use "Save as" first.
+  "Cancel". Re-opening the layout that is already open (to revert it) offers "Discard and
+  reload" as the default instead. A session without a name (`--chart`) cannot "Save, then
+  load"; use "Save as" first.
 - The open layout is saved automatically on exit and reopened at the next start. The first start
   opens the built-in layout (watchlist, AAPL 5m, SPY 1D), saved as "Default".
 - `--chart` arguments replace the saved layout for that session; such a session is not saved on

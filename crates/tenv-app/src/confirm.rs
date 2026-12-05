@@ -39,7 +39,7 @@ pub enum PendingAction {
 }
 
 /// A non-destructive answer offered before the confirm button, and taken by Enter when
-/// available.
+/// available and [`Choice::default`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub action: PendingAction,
@@ -48,6 +48,10 @@ pub struct Choice {
     /// Why the choice cannot be taken now (the button is shown disabled with this as its
     /// tooltip); `None`: available.
     pub unavailable: Option<String>,
+    /// Whether Enter takes this choice (drawn in bold) when it is available; `false` keeps
+    /// Enter on the confirm button (e.g. re-loading the open layout, where the user most
+    /// likely wants to revert).
+    pub default: bool,
 }
 
 impl Choice {
@@ -95,6 +99,11 @@ impl Confirmation {
     /// The preferred choice, if offered and available.
     fn available_preferred(&self) -> Option<&Choice> {
         self.preferred.as_ref().filter(|c| c.is_available())
+    }
+
+    /// Whether Enter (and the bold style) goes to the preferred choice.
+    fn enter_takes_preferred(&self) -> bool {
+        self.available_preferred().is_some_and(|c| c.default)
     }
 }
 
@@ -169,7 +178,8 @@ impl Confirm {
 
     /// Draws the pending confirmation as a modal dialog: the preferred choice (if offered), the
     /// confirm button and "Cancel". Enter (a new press, not key repeat) takes the default
-    /// answer, drawn in bold: the preferred choice when available, else the confirm button
+    /// answer, drawn in bold: the preferred choice when available and marked default, else the
+    /// confirm button
     /// (Enter on a focused "Cancel" cancels). Escape, "Cancel" or a click outside the dialog
     /// cancels. The preferred choice and the confirm answer are only accepted [`ARM_DELAY`]
     /// after the dialog appeared. Returns the answer given in this frame, if any.
@@ -184,7 +194,7 @@ impl Confirm {
             let wait = (ARM_DELAY - since_open).max(0.0);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
-        let default_preferred = c.available_preferred().is_some();
+        let default_preferred = c.enter_takes_preferred();
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::unique("tenv-confirm")).show(ctx, |ui| {
             ui.set_max_width(380.0);
@@ -511,6 +521,7 @@ mod tests {
             },
             label: "Save, then load",
             unavailable: (!available).then(|| "no name".to_owned()),
+            default: true,
         })
     }
 
@@ -586,6 +597,29 @@ mod tests {
         assert_eq!(
             frame(&ctx, &mut c, key(Key::Escape)),
             Some(Answer::Cancelled)
+        );
+    }
+
+    #[test]
+    fn enter_stays_on_confirm_when_the_preferred_choice_is_not_default() {
+        let ctx = egui::Context::default();
+        let mut c = Confirm::default();
+        let mut reload = load_over_changes(true);
+        if let Some(p) = reload.preferred.as_mut() {
+            p.default = false;
+        }
+        c.request(reload.clone());
+        frame(&ctx, &mut c, vec![]);
+        wait(&ctx, &mut c);
+        assert_eq!(frame(&ctx, &mut c, key(Key::Enter)), discarded());
+        // The choice itself can still be taken (by its button).
+        c.request(reload);
+        assert_eq!(
+            c.choose_preferred(),
+            Some(PendingAction::SaveThenLoadLayout {
+                save: "Default".into(),
+                load: "Swing".into(),
+            })
         );
     }
 
