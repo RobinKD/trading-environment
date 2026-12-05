@@ -553,6 +553,7 @@ impl TradingApp {
             .config(config)
             .ui(ui, |ui| {
                 ui.set_min_width(300.0);
+                ui.set_max_width(420.0);
                 let (text, color) = connection_label(self.state.connection());
                 ui.horizontal(|ui| {
                     status_dot(ui, color);

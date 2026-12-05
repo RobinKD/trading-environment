@@ -8,13 +8,14 @@ project plan and agreed decisions.
 | Crate | Purpose |
 |---|---|
 | `crates/tenv-core` | Domain types (contracts, bars, timeframes, quotes, market-data type), exchange sessions, bar aggregation, the UI <-> backend `Command`/`Event` protocol, the `MarketDataBackend` trait and the ref-counted subscription registry |
+| `crates/tenv-ib` | The TWS backend over the [`ibapi`](https://docs.rs/ibapi) crate (6.1): connection with auto-reconnect and server-version check, contract search and details, history, live bars and quotes with the real-time -> delayed fallback, line usage. Read-only: it has no code path for orders |
 | `crates/tenv-mock` | Deterministic fake market-data backend (random-walk history, live 5-second bars and quotes, delayed-data simulation); used by `--mock` and tests |
 | `crates/tenv-indicators` | Pure, incremental indicators (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume MA) |
 | `crates/tenv-charts` | Chart widget drawn with egui's painter: candles / OHLC / line, volume pane, bar-index time axis in the exchange time zone, auto/manual price axis, crosshair, last-price line, extended-hours shading, pan/zoom, scroll-back |
-| `crates/tenv-store` | Local SQLite database (`rusqlite`, bundled): watchlists, saved layouts, settings and the bar cache (the cache is used once the TWS backend arrives) |
+| `crates/tenv-store` | Local SQLite database (`rusqlite`, bundled): watchlists, saved layouts, settings and the bar cache (wired into TWS history requests in increment 4b) |
 | `crates/tenv-app` | The `trading-environment` binary: eframe + egui_dock layout of chart and watchlist panels, symbol linking, saved layouts, toolbar, status bar |
 
-Indicators on charts and the TWS (`ibapi`) backend come in later increments.
+Indicators on charts come in a later increment.
 
 ## Development environment
 
@@ -129,23 +130,25 @@ name in the system time-zone database (`/usr/share/zoneinfo`, package `tzdata` o
 updates of DST rules apply without a rebuild; a copy of the database compiled into the binary is
 the fallback when the system one is missing or lacks a zone.
 
-The tests need neither TWS nor a display: anything that would talk to TWS runs against
-`tenv-mock`, with Tokio's paused clock so simulated market time passes instantly, and the chart
-widget is exercised through headless egui frames.
+The tests need neither TWS nor a display: the app's flows run against `tenv-mock`, the TWS
+backend's engine runs against a scripted fake TWS behind its `TwsApi` trait, both with Tokio's
+paused clock so simulated time passes instantly, and the chart widget is exercised through
+headless egui frames. One test connects the real `ibapi` client to a closed local port.
 
 ## Running
 
-The TWS backend is not wired up yet, so the app currently runs on simulated data only:
-
 ```sh
-cargo run --release -p tenv-app -- --mock
+cargo run --release -p tenv-app              # TWS on 127.0.0.1:7497 (paper), client id 1
+cargo run --release -p tenv-app -- --mock    # simulated market data, no TWS
 ```
-
-Without `--mock` it prints a short notice and exits with status 2.
 
 | Option | Meaning |
 |---|---|
-| `--mock` | Use the built-in mock market data (required for now) |
+| `--mock` | Use the built-in mock market data instead of TWS |
+| `--host HOST` | TWS host for this session (default: the saved setting, else `127.0.0.1`) |
+| `--port PORT` | TWS API port for this session: `7497` paper, `7496` live (default: the saved setting, else `7497`) |
+| `--client-id N` | TWS API client id for this session (default: the saved setting, else `1`) |
+| `--log-tws FILE` | Append a debug log of the TWS connection (`tenv_ib` and `ibapi`) to FILE, with account ids masked (`DU*****`); created readable by your user only |
 | `--chart SYMBOL[:TF[:TYPE]]` | Chart to open at start-up; repeatable. `TF` is `1m`..`4h`, `1D`, `1W`, `1M` (default `1D`), `TYPE` is `candles`, `ohlc` or `line`. Default: `AAPL:5m` and `SPY:1D` |
 | `--seed N` | Mock: seed of the generated prices (same seed, same data) |
 | `--speed X` | Mock: simulated seconds per real second |
@@ -154,9 +157,67 @@ Without `--mock` it prints a short notice and exits with status 2.
 
 Example: `cargo run --release -p tenv-app -- --mock --chart AAPL:5m --chart NQ:15m:line --chart ES:1h:ohlc`.
 
+`--host`, `--port`, `--client-id` and `--log-tws` cannot be combined with `--mock`.
+
 The mock knows US stocks/ETFs (AAPL, MSFT, SPY, QQQ, every symbol of the default watchlist, ...),
 futures (ES, NQ, CL, GC as front month and continuous) and indices (SPX, NDX, VIX). NQ and NDX simulate a missing real-time
 entitlement and show a **Delayed** badge.
+
+### Connecting to TWS
+
+TWS setup (once): Global Configuration > API > Settings: enable "ActiveX and Socket Clients",
+note the socket port (7497 paper / 7496 live), add 127.0.0.1 to "Trusted IPs". Enabling
+"Read-Only API" there is recommended: the app only reads market data and contract information
+and never places, modifies or cancels orders (a test scans the TWS backend's sources for order
+APIs), but the setting makes TWS enforce it. TWS 10.30 or newer is required (API server
+version 213+); older versions are refused with a message.
+
+- The app connects at start (unless `--mock`) and keeps retrying while TWS is not reachable
+  (1, 2, 3, 5, 8, ... up to every 30 seconds), also after TWS restarts or the connection drops.
+  The status bar shows the state; the reason (TWS not running or API disabled, client id in
+  use, paper-trading disclaimer not accepted) is shown once in the status bar and the TWS menu.
+- The **TWS host:port** menu in the menu bar shows the state and the last error, and lets you
+  change host, port and client id: **Connect** saves them (used at the next start) and
+  reconnects; **Disconnect** stops until you press Connect again. Command-line options override
+  the saved settings for one session without saving them.
+- The badge next to it is a red **LIVE** when the port is 7496 or TWS reports a live account,
+  **PAPER** otherwise.
+- When TWS loses its own connection to IB's servers, the status bar says so and the data
+  pauses; charts and watchlists resubscribe when TWS is back.
+- Market data: the app asks TWS for real-time data where your account has it and delayed data
+  (15-20 minutes) otherwise, per instrument; delayed data shows a **Delayed** badge on the chart
+  and the watchlist. Without any market-data permission for an instrument the chart or row shows
+  IB's message.
+- Live bars come from TWS's 5-second real-time bars (stocks, ETFs, futures) or from trade ticks
+  (indices, and instruments without real-time-bar permission). Weekly and monthly bars are built
+  from daily bars, 2h and 4h from hourly bars, with the app's session stamps.
+- Continuous futures (`ES`, `NQ`, ... in the watchlist) chart the CONTFUT history; live updates
+  come from the current front month.
+- Line usage ("Lines n/100" in the status bar): every distinct instrument with live chart bars
+  and every distinct instrument with watchlist quotes takes one line; panels showing the same
+  instrument share it. History requests take none.
+
+### TWS checklist (owner)
+
+Please check on your machine, with TWS (paper first):
+
+1. Start without `--mock`: the status bar reaches "Connected to TWS (server N)" with N >= 213;
+   the badge says PAPER. Start once with TWS closed: "Reconnecting" with the readable reason,
+   then start TWS: the app connects by itself.
+2. Search AAPL, ES and SPX in a chart's symbol field: results appear (stock, continuous future,
+   index) and load.
+3. Charts: AAPL in 1m, 5m, 1h, 1D, 1W and 1M, RTH on and off; ES (continuous) in 5m and 1D;
+   SPX 1D. Bars look right, the price decimals match the tick size, the forming bar moves.
+4. Watchlist: stock rows update live; rows without a real-time subscription (often futures and
+   indices) show values with the Delayed badge rather than nothing.
+5. Restart TWS while the app runs: the app reconnects and the charts/watchlist come back.
+6. "Lines n/100" in the status bar matches the open charts plus watchlist rows.
+7. Port 7496 (live TWS, or `--port 7496`): the badge is a red LIVE.
+8. `--log-tws /tmp/tws.log`: the file has no account numbers in clear.
+
+Still to verify with TWS (open questions): how IB stamps `1 W` / `1 M` bars around holidays (e.g.
+Presidents' Day; the app builds them from daily bars); whether real-time bars count against the
+line limit on your account; CME regular-hours times once TWS's trading/liquid hours are loaded.
 
 ### Using the charts
 
@@ -233,6 +294,9 @@ link group, watchlist and sort order:
 Everything is stored in one SQLite file, `tenv.db`, in the data directory (see `--data-dir`); the
 file is readable by your user only (mode 0600). If it cannot be opened, the app runs with an
 in-memory database and says so in the status bar ("Storage: in memory only"); nothing is saved
-then. With `--mock`, no market data is written to the bar cache.
+then. With `--mock`, no market data is written to the bar cache. The TWS connection settings
+(host, port, client id) are stored there too, when you press Connect in the TWS menu.
 
 Logging goes to stderr; set `RUST_LOG=debug` (or e.g. `RUST_LOG=tenv_app=debug`) for more.
+`--log-tws FILE` writes a debug log of the TWS connection to a file (account ids masked), for
+diagnosing connection or data problems.
