@@ -46,6 +46,13 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Default layout | Watchlist left (25%), AAPL 5m (red group) stacked above SPY 1D (unlinked) |
 | Unlinked watchlist click | With no recently used chart, opens a new 1D chart |
 | Futures contract month | The user can pick the contract month (watchlist and chart); the suggested default is the month with the highest traded volume (increment 4, needs TWS contract details/volume). No Bitcoin futures in the default watchlist |
+| Increment 4 split | 4a connection (panel, auto-connect, reconnect, server-version check, contract search, history/live bars/quotes from TWS, delayed fallback, line usage); 4b history at scale (pacing queue, bar cache wired in, scroll-back); 4c line budget and futures contract months. Each through the full workflow |
+| Connection defaults | 127.0.0.1, port 7497 (paper), client id 1; remembered in settings; auto-connect at startup unless `--mock` |
+| Read-only app | The app never places, modifies or cancels orders. Connecting to the live port (7496) is allowed and shows a red "LIVE" badge; recommend TWS's "Read-Only API" setting |
+| Line budget | Only visible watchlist rows hold a quote line; charts take priority over watchlist rows; rows without a line show "—" with a tooltip. The limit is a setting (default 100); when IB refuses a request for exceeding the limit, lower the effective limit to the number of lines actually held |
+| Contract month choice | The highest-volume month is chosen only when the current contract expires or none is set; otherwise the chosen month is kept. The user can always pick another month |
+| Owner's market data | Only US stocks/ETFs are expected to be real-time; futures and indices are expected to fall back to delayed |
+| TWS testing | Each part comes with a checklist to run against paper TWS; a `--log-tws` option writes a log the owner can send back |
 
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
