@@ -56,6 +56,7 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Connection settings | Connect in the connection menu saves host/port/client id for the next start (no separate Save). Read-Only API: recommendation in the menu and README only (the API cannot detect it) |
 | LIVE/PAPER badge | From the account ids TWS reports once connected (paper accounts start with `DU`/`DF`/`DI`; any other account means LIVE); before accounts are known, the live ports 7496 (TWS) and 4001 (IB Gateway) show LIVE (conservative) |
 | `--log-tws` level | Debug level (every TWS message) is fine for a troubleshooting option |
+| 4b defaults (Integrator's proposal, owner may change) | Bar cache keeps everything (no size cap or eviction yet) with a "Clear bar cache" menu action (confirmed) and its size shown; only completed bars are cached and the newest stretch is always re-requested; if fresh TWS data disagrees with cached bars where they overlap (e.g. split adjustment), that series' cache is dropped and reloaded. Pacing follows IB's documented rules; queued history requests are shown in the status bar; priority: initial load of a visible chart > scroll-back > anything else. Scroll-back loads one initial-history-size chunk per step and stops at IB's earliest available data |
 
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
