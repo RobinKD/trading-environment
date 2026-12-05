@@ -54,7 +54,7 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Owner's market data | Only US stocks/ETFs are expected to be real-time; futures and indices are expected to fall back to delayed |
 | TWS testing | Each part comes with a checklist to run against paper TWS; a `--log-tws` option writes a log the owner can send back |
 | Connection settings | Connect in the connection menu saves host/port/client id for the next start (no separate Save). Read-Only API: recommendation in the menu and README only (the API cannot detect it) |
-| LIVE/PAPER badge | From the account ids TWS reports once connected (paper accounts start with `DU`/`DF`/`DI`; any other account means LIVE); before accounts are known, port 7496 shows LIVE (conservative) |
+| LIVE/PAPER badge | From the account ids TWS reports once connected (paper accounts start with `DU`/`DF`/`DI`; any other account means LIVE); before accounts are known, the live ports 7496 (TWS) and 4001 (IB Gateway) show LIVE (conservative) |
 | `--log-tws` level | Debug level (every TWS message) is fine for a troubleshooting option |
 
 ## Status and next steps
@@ -62,13 +62,13 @@ Increment plan for M1 (each through the full multi-agent workflow):
 1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
 2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps: **done**. Nix flake dev environment (`flake.nix`, `tenv-run` runner, README): **done**.
 3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking + confirmation popups: **done** (bar cache API built and tested; wired into history requests in increment 4).
-4. tenv-ib (ibapi 6.1.0): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
+4. tenv-ib (ibapi 6.1.0): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage. 4a (connection, search, history/live data, contract details, LIVE/PAPER badge, `--log-tws`): **done**, owner's TWS checklist (README "TWS checklist (owner)") pending. 4b next, then 4c.
 5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line). Also from the 2b answers: shade only bars entirely outside RTH, fix the crosshair label and zoom-out issues, add a 10s timeframe as the smallest.
 
 To verify on the owner's machine with TWS (increment 4): how IB stamps `1 W` / `1 M` bars around holidays (e.g. Presidents' Day); whether real-time bars count against the line limit; CME regular-hours times once `tradingHours`/`liquidHours` are loaded.
 
 Open follow-ups (carry into the increments named):
-- Increment 4: wire the tenv-store bar cache into history requests (never with `--mock`); enforce a quote-line budget against the 100-line limit (watchlists can request more); map CONTFUT watchlist rows to a contract month (user-selectable, default = highest volume); reject far-future live bars in tenv-ib; put contract details into the protocol; mock weekly `EndDuration` history starting on a weekend returns one bar fewer (Saturday–Friday weeks), which matters for the cache and pacing.
+- Increment 4: wire the tenv-store bar cache into history requests (never with `--mock`); enforce a quote-line budget against the 100-line limit (watchlists can request more); map CONTFUT watchlist rows to a contract month (user-selectable, default = highest volume); mock weekly `EndDuration` history starting on a weekend returns one bar fewer (Saturday–Friday weeks), which matters for the cache and pacing.
 - M4 (links): clear `LD_LIBRARY_PATH` and the Mesa/EGL variables when spawning the browser, so the Nix fallback doesn't leak into it.
 - Optional: pin nixGL to a commit in the README; consider `resolver.feature-unification = "workspace"` to avoid dependency rebuilds when alternating `-p tenv-app` and `--workspace` builds; `paste` (via egui_dock) is unmaintained, build-time only.
 - An IB override opening before the template trading-day start (e.g. CME 16:30 instead of 17:00 CT) counts toward the previous trading date; the owner chose to leave it.
