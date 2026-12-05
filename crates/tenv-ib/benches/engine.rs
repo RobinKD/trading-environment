@@ -5,6 +5,9 @@
 //!   real-time bid/ask/last/volume ticks.
 //! - `10 tick-built bar lines x3`: 10 contracts without real-time bars (ticks build the bars),
 //!   each charted three times (1m, 5m, 1h).
+//!
+//! Reported times are CPU time of the (single) runtime thread, read from
+//! `/proc/thread-self/schedstat` (Linux only).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -194,11 +197,18 @@ fn setup(quote_lines: usize, bar_lines: usize) -> Setup {
     }
 }
 
+/// CPU time of the calling thread (Linux): the runtime is single-threaded, so this is the
+/// work of the engine and its line workers, without the idle waits for the flush timer.
+fn thread_cpu() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    let ns: u64 = stat.split_whitespace().next().unwrap().parse().unwrap();
+    Duration::from_nanos(ns)
+}
+
 /// Pushes `rounds` rounds of ticks to every line, then a sentinel last price, and waits until
-/// every subscription has seen the sentinel.
+/// every subscription has seen the sentinel. Returns the CPU time spent processing.
 fn run(s: &mut Setup, rounds: usize, sentinel: f64) -> Duration {
     let feeds: Vec<Feed> = s.tws.0.lock().unwrap().values().cloned().collect();
-    let start = Instant::now();
     for r in 0..rounds {
         let p = 100.0 + (r % 20) as f64 * 0.01;
         for f in &feeds {
@@ -218,6 +228,7 @@ fn run(s: &mut Setup, rounds: usize, sentinel: f64) -> Duration {
     }
     let mut waiting: HashSet<RequestId> = s.quotes.keys().chain(s.bars.keys()).copied().collect();
     let handle = &mut s.handle;
+    let start = thread_cpu();
     s.rt.block_on(async {
         while !waiting.is_empty() {
             let ev = tokio::time::timeout(Duration::from_secs(10), handle.recv())
@@ -237,7 +248,7 @@ fn run(s: &mut Setup, rounds: usize, sentinel: f64) -> Duration {
             }
         }
     });
-    start.elapsed()
+    thread_cpu() - start
 }
 
 fn bench_engine(c: &mut Criterion) {
