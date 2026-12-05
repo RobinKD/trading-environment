@@ -99,11 +99,12 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow!("UI error: {e}"))
 }
 
-/// Logs to stderr (level from `RUST_LOG`, default `warn`) and, with `--log-tws FILE`, the TWS
+/// Logs to stderr (level from `RUST_LOG`, default `warn`, account ids masked) and, with `--log-tws FILE`, the TWS
 /// connection at debug level to FILE (appended, account ids masked, readable by the user only).
 fn init_logging(log_tws: Option<&Path>) -> anyhow::Result<()> {
     let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        // Masked too: `RUST_LOG=debug` passes ibapi's raw message dumps (managed accounts).
+        .with_writer(|| MaskingWriter::new(std::io::stderr()))
         .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")));
     let file = match log_tws {
         Some(path) => {
