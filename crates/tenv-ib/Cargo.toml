@@ -1,0 +1,23 @@
+[package]
+name = "tenv-ib"
+description = "Interactive Brokers TWS backend (read-only market data) implementing tenv-core's MarketDataBackend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tenv-core.workspace = true
+futures.workspace = true
+ibapi.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
