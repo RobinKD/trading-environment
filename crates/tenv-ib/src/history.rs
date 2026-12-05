@@ -225,6 +225,10 @@ fn daily_anchor(
     schedule.day_start_utc(date)
 }
 
+/// How far past the end of the requested window a history bar may start (daily bars are
+/// stamped at their session start, which can lie a little after the clock in edge cases).
+const MAX_HISTORY_SKEW: SignedDuration = SignedDuration::from_hours(48);
+
 /// A TWS bar as an app bar (without final stamp for daily bars); `None` if unusable.
 fn to_bar(schedule: &SessionSchedule, mode: SessionMode, raw: &RawBar) -> Option<Bar> {
     let time = match raw.time {
@@ -247,10 +251,14 @@ pub fn convert(
     plan: &HistoryPlan,
     schedule: &SessionSchedule,
 ) -> Result<Vec<Bar>, BackendError> {
+    // Bars far past the requested window are bad data (or a bad TWS clock): one of them would
+    // become the chart's last bar, so live bars land before it and the price line shows it.
+    let latest = plan.end.checked_add(MAX_HISTORY_SKEW).unwrap_or(plan.end);
     let mut bars: Vec<Bar> = raw
         .bars
         .iter()
         .filter_map(|b| to_bar(schedule, plan.mode, b))
+        .filter(|b| b.time <= latest)
         .collect();
     let dropped = raw.bars.len() - bars.len();
     if dropped > 0 {
@@ -614,6 +622,42 @@ mod tests {
             "Monday = Sunday 17:00 CT"
         );
         assert_eq!(bars[2].time, ct(2026, 6, 15, 17, 0));
+    }
+
+    #[test]
+    fn far_future_history_bars_are_dropped() {
+        let s = SessionSchedule::us_equities();
+        let now = et(2026, 6, 16, 10, 0);
+        let bar = |time| raw(time, 10.0, 11.0, 9.0, 10.5, Some(100.0));
+        let history = RawHistory {
+            start: None,
+            end: None,
+            bars: vec![
+                bar(RawBarTime::Time(et(2026, 6, 16, 9, 55))),
+                bar(RawBarTime::Time(et(2036, 6, 16, 9, 55))),
+                bar(RawBarTime::Date(date(2026, 6, 16))),
+                bar(RawBarTime::Date(date(2090, 1, 2))),
+            ],
+        };
+        for tf in [Timeframe::Min5, Timeframe::Day1, Timeframe::Week1] {
+            let r = req(
+                ContractRef::stock("AAPL", "NASDAQ"),
+                tf,
+                HistoryRange::EndDuration {
+                    end: None,
+                    duration: HistoryDuration::Days(5),
+                },
+                false,
+            );
+            let p = plan(&r, r.contract.clone(), &s, now).unwrap();
+            let bars = convert(&history, &p, &s).unwrap();
+            assert!(!bars.is_empty(), "{tf}");
+            assert!(
+                bars.iter().all(|b| b.time <= now),
+                "{tf}: {:?}",
+                bars.iter().map(|b| b.time).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
