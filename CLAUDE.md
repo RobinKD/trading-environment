@@ -53,6 +53,9 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Contract month choice | The highest-volume month is chosen only when the current contract expires or none is set; otherwise the chosen month is kept. The user can always pick any other listed contract month, in the watchlist and in charts |
 | Owner's market data | Only US stocks/ETFs are expected to be real-time; futures and indices are expected to fall back to delayed |
 | TWS testing | Each part comes with a checklist to run against paper TWS; a `--log-tws` option writes a log the owner can send back |
+| Connection settings | Connect in the connection menu saves host/port/client id for the next start (no separate Save). Read-Only API: recommendation in the menu and README only (the API cannot detect it) |
+| LIVE/PAPER badge | From the account ids TWS reports once connected (paper accounts start with `DU`/`DF`/`DI`; any other account means LIVE); before accounts are known, port 7496 shows LIVE (conservative) |
+| `--log-tws` level | Debug level (every TWS message) is fine for a troubleshooting option |
 
 ## Status and next steps
 Increment plan for M1 (each through the full multi-agent workflow):
