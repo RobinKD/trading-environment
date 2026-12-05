@@ -32,31 +32,43 @@ impl Backend {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     init_logging(args.log_tws.as_deref())?;
+    // Check the command line before touching the data directory, so invalid options leave
+    // nothing behind (as before the store existed).
+    let mock = if args.mock {
+        Some(
+            MockBackend::new(MockConfig {
+                seed: args.seed,
+                speed: args.speed,
+                always_open: args.always_open,
+                ..MockConfig::default()
+            })
+            .context("invalid mock configuration")?,
+        )
+    } else {
+        args.connection(tenv_core::ConnectionConfig::default())
+            .validate()
+            .map_err(|e| anyhow!("invalid connection options: {e}"))?;
+        None
+    };
     // A database that cannot be opened is not fatal: the app runs on an in-memory store and
     // shows why in the status bar.
     let opened = open_store(args.data_dir.as_deref()).context("cannot create any database")?;
-    let (backend, setup) = if args.mock {
-        let mock = MockBackend::new(MockConfig {
-            seed: args.seed,
-            speed: args.speed,
-            always_open: args.always_open,
-            ..MockConfig::default()
-        })
-        .context("invalid mock configuration")?;
-        (Backend::Mock(mock), ConnectionSetup::mock())
-    } else {
-        let (stored, warning) = connection::load_config(&opened.store);
-        if let Some(w) = warning {
-            tracing::warn!("{w}");
+    let (backend, setup) = match mock {
+        Some(mock) => (Backend::Mock(mock), ConnectionSetup::mock()),
+        None => {
+            let (stored, warning) = connection::load_config(&opened.store);
+            if let Some(w) = warning {
+                tracing::warn!("{w}");
+            }
+            let config = args.connection(stored);
+            config
+                .validate()
+                .map_err(|e| anyhow!("invalid connection options: {e}"))?;
+            (
+                Backend::Tws(TwsBackend::new()),
+                ConnectionSetup::tws(config),
+            )
         }
-        let config = args.connection(stored);
-        config
-            .validate()
-            .map_err(|e| anyhow!("invalid connection options: {e}"))?;
-        (
-            Backend::Tws(TwsBackend::new()),
-            ConnectionSetup::tws(config),
-        )
     };
     let mut store = Some(opened.store);
     let store_error = opened.error;
