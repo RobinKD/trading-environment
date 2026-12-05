@@ -1,40 +1,64 @@
 //! `trading-environment` binary.
 
-use std::sync::Arc;
+use std::fs::File;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context as _};
 use clap::Parser;
+use tenv_app::connection::{self, ConnectionSetup};
 use tenv_app::storage::open_store;
 use tenv_app::{Args, TradingApp};
-use tenv_core::{spawn_backend, WakeFn, DEFAULT_EVENT_CAPACITY};
+use tenv_core::{spawn_backend, BackendHandle, WakeFn, DEFAULT_EVENT_CAPACITY};
+use tenv_ib::{MaskingWriter, TwsBackend};
 use tenv_mock::{MockBackend, MockConfig};
+use tracing_subscriber::filter::{EnvFilter, LevelFilter, Targets};
+use tracing_subscriber::prelude::*;
+
+/// The market-data backend chosen on the command line.
+enum Backend {
+    Mock(MockBackend),
+    Tws(TwsBackend),
+}
+
+impl Backend {
+    fn spawn(self, wake: WakeFn) -> anyhow::Result<BackendHandle> {
+        Ok(match self {
+            Backend::Mock(b) => spawn_backend(b, wake, DEFAULT_EVENT_CAPACITY)?,
+            Backend::Tws(b) => spawn_backend(b, wake, DEFAULT_EVENT_CAPACITY)?,
+        })
+    }
+}
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
     let args = Args::parse();
-    if !args.mock {
-        eprintln!(
-            "trading-environment: the TWS backend is not available yet (it arrives in a later \
-             increment).\nRun with --mock to use simulated market data, e.g.\n\n    \
-             trading-environment --mock\n"
-        );
-        std::process::exit(2);
-    }
-    let mock = MockBackend::new(MockConfig {
-        seed: args.seed,
-        speed: args.speed,
-        always_open: args.always_open,
-        ..MockConfig::default()
-    })
-    .context("invalid mock configuration")?;
+    init_logging(args.log_tws.as_deref())?;
     // A database that cannot be opened is not fatal: the app runs on an in-memory store and
     // shows why in the status bar.
     let opened = open_store(args.data_dir.as_deref()).context("cannot create any database")?;
+    let (backend, setup) = if args.mock {
+        let mock = MockBackend::new(MockConfig {
+            seed: args.seed,
+            speed: args.speed,
+            always_open: args.always_open,
+            ..MockConfig::default()
+        })
+        .context("invalid mock configuration")?;
+        (Backend::Mock(mock), ConnectionSetup::mock())
+    } else {
+        let (stored, warning) = connection::load_config(&opened.store);
+        if let Some(w) = warning {
+            tracing::warn!("{w}");
+        }
+        let config = args.connection(stored);
+        config
+            .validate()
+            .map_err(|e| anyhow!("invalid connection options: {e}"))?;
+        (
+            Backend::Tws(TwsBackend::new()),
+            ConnectionSetup::tws(config),
+        )
+    };
     let mut store = Some(opened.store);
     let store_error = opened.error;
 
@@ -48,6 +72,7 @@ fn main() -> anyhow::Result<()> {
     };
     let charts = args.charts.clone();
     let always_open = args.always_open;
+    let mut backend = Some(backend);
     eframe::run_native(
         "Trading Environment",
         options,
@@ -55,18 +80,62 @@ fn main() -> anyhow::Result<()> {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             let ctx = cc.egui_ctx.clone();
             let wake: WakeFn = Arc::new(move || ctx.request_repaint());
-            let backend = spawn_backend(mock, wake, DEFAULT_EVENT_CAPACITY)?;
+            let backend = backend
+                .take()
+                .ok_or_else(|| anyhow!("the app was created twice"))?
+                .spawn(wake)?;
             let store = store
                 .take()
                 .ok_or_else(|| anyhow!("the app was created twice"))?;
-            Ok(Box::new(TradingApp::new(
+            Ok(Box::new(TradingApp::with_connection(
                 backend,
                 store,
                 store_error.clone(),
                 &charts,
                 always_open,
+                setup.clone(),
             )))
         }),
     )
     .map_err(|e| anyhow!("UI error: {e}"))
+}
+
+/// Logs to stderr (level from `RUST_LOG`, default `warn`) and, with `--log-tws FILE`, the TWS
+/// connection at debug level to FILE (appended, account ids masked, readable by the user only).
+fn init_logging(log_tws: Option<&Path>) -> anyhow::Result<()> {
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")));
+    let file = match log_tws {
+        Some(path) => {
+            let file = open_log(path)
+                .with_context(|| format!("cannot open the TWS log {}", path.display()))?;
+            let targets = Targets::new()
+                .with_target("tenv_ib", LevelFilter::DEBUG)
+                .with_target("ibapi", LevelFilter::DEBUG);
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(Mutex::new(MaskingWriter::new(file)))
+                    .with_filter(targets),
+            )
+        }
+        None => None,
+    };
+    tracing_subscriber::registry()
+        .with(stderr)
+        .with(file)
+        .try_init()
+        .map_err(|e| anyhow!("cannot set up logging: {e}"))
+}
+
+fn open_log(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }

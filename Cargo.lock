@@ -3061,6 +3061,7 @@ dependencies = [
  "serde_json",
  "tenv-charts",
  "tenv-core",
+ "tenv-ib",
  "tenv-mock",
  "tenv-store",
  "thiserror 2.0.21",

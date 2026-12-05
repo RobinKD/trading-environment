@@ -37,6 +37,39 @@ pub struct Args {
     /// `$XDG_DATA_HOME/trading-environment`, else `~/.local/share/trading-environment`.
     #[arg(long, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
+
+    /// TWS host (default: the saved setting, else 127.0.0.1). Not saved.
+    #[arg(long, value_name = "HOST", conflicts_with = "mock")]
+    pub host: Option<String>,
+
+    /// TWS API port: 7497 = paper, 7496 = live (default: the saved setting, else 7497).
+    /// Not saved.
+    #[arg(long, value_name = "PORT", conflicts_with = "mock")]
+    pub port: Option<u16>,
+
+    /// TWS API client id (default: the saved setting, else 1). Not saved.
+    #[arg(long, value_name = "ID", conflicts_with = "mock")]
+    pub client_id: Option<i32>,
+
+    /// Write a debug log of the TWS connection to FILE (account ids masked).
+    #[arg(long, value_name = "FILE", conflicts_with = "mock")]
+    pub log_tws: Option<PathBuf>,
+}
+
+impl Args {
+    /// `stored` with the connection options given on the command line applied.
+    pub fn connection(&self, stored: tenv_core::ConnectionConfig) -> tenv_core::ConnectionConfig {
+        tenv_core::ConnectionConfig {
+            host: self.host.clone().unwrap_or(stored.host),
+            port: self.port.unwrap_or(stored.port),
+            client_id: self.client_id.unwrap_or(stored.client_id),
+        }
+    }
+
+    /// Whether any connection option was given on the command line.
+    pub fn overrides_connection(&self) -> bool {
+        self.host.is_some() || self.port.is_some() || self.client_id.is_some()
+    }
 }
 
 /// A chart requested on the command line.
@@ -171,5 +204,42 @@ mod tests {
         assert_eq!(a.data_dir, None);
         let a = Args::try_parse_from(["trading-environment", "--data-dir", "/tmp/x y"]).unwrap();
         assert_eq!(a.data_dir, Some(PathBuf::from("/tmp/x y")));
+        assert!(!a.overrides_connection());
+    }
+
+    #[test]
+    fn connection_options() {
+        let stored = tenv_core::ConnectionConfig {
+            host: "10.0.0.2".into(),
+            port: 4002,
+            client_id: 7,
+        };
+        let a = Args::try_parse_from(["trading-environment"]).unwrap();
+        assert_eq!(a.connection(stored.clone()), stored);
+        let a = Args::try_parse_from([
+            "trading-environment",
+            "--port",
+            "7496",
+            "--client-id",
+            "3",
+            "--log-tws",
+            "/tmp/tws.log",
+        ])
+        .unwrap();
+        assert!(a.overrides_connection());
+        let c = a.connection(stored);
+        assert_eq!(
+            (c.host.as_str(), c.port, c.client_id),
+            ("10.0.0.2", 7496, 3)
+        );
+        assert_eq!(a.log_tws, Some(PathBuf::from("/tmp/tws.log")));
+        for bad in [
+            &["trading-environment", "--mock", "--port", "7497"][..],
+            &["trading-environment", "--mock", "--log-tws", "x"],
+            &["trading-environment", "--port", "70000"],
+            &["trading-environment", "--client-id", "x"],
+        ] {
+            assert!(Args::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 }

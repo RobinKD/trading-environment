@@ -1,5 +1,5 @@
 //! Trading Environment desktop app: eframe + egui_dock shell around `tenv-charts`, driven by a
-//! market-data backend (`tenv-mock` for now) on a background thread, with watchlists and layouts
+//! market-data backend (`tenv-ib` for TWS, or `tenv-mock`) on a background thread, with watchlists and layouts
 //! stored by `tenv-store`.
 //!
 //! The binary is `trading-environment` (`src/main.rs`); the modules live in this library so the
@@ -8,6 +8,7 @@
 pub mod app;
 pub mod args;
 pub mod confirm;
+pub mod connection;
 pub mod layout;
 pub mod linking;
 pub mod panel;

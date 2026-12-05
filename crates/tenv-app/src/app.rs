@@ -12,6 +12,7 @@ use tenv_store::{Store, WatchlistSummary};
 
 use crate::args::ChartSpec;
 use crate::confirm::{Answer, Choice, Confirm, Confirmation, PendingAction};
+use crate::connection::{self, ConnectionForm, ConnectionSetup};
 use crate::layout::{self, Layout};
 use crate::linking::LinkGroup;
 use crate::panel::PanelId;
@@ -42,6 +43,14 @@ pub struct TradingApp {
     /// The layout as last saved or loaded (with the current panel ids), to tell whether
     /// replacing it would discard changes. `None`: nothing could be captured.
     clean_layout: Option<Layout>,
+    /// The backend behind the app (TWS or the mock).
+    backend_kind: BackendKind,
+    /// Settings of the current (or last requested) TWS connection.
+    connection: ConnectionConfig,
+    /// The connection menu's fields.
+    connection_form: ConnectionForm,
+    /// Last message of the connection menu (`true`: an error).
+    connection_message: Option<(String, bool)>,
 }
 
 /// Result of a command that may need confirmation first: `None` while it waits for the user's
@@ -53,19 +62,42 @@ impl TradingApp {
     /// Builds the app: seeds the default watchlist on first start, opens the start-up layout
     /// (`--chart` arguments, else the last used layout, else the default) and connects the
     /// backend. `store_error` is shown in the status bar when `store` is an in-memory fallback.
+    ///
+    /// For the mock backend; see [`with_connection`](Self::with_connection) for TWS.
     pub fn new(
+        backend: BackendHandle,
+        store: Store,
+        store_error: Option<String>,
+        charts: &[ChartSpec],
+        always_open: bool,
+    ) -> Self {
+        Self::with_connection(
+            backend,
+            store,
+            store_error,
+            charts,
+            always_open,
+            ConnectionSetup::mock(),
+        )
+    }
+
+    /// Like [`new`](Self::new), connecting the backend with `setup` (TWS host, port, client
+    /// id). The connection is started right away; the TWS backend keeps retrying until TWS
+    /// answers.
+    pub fn with_connection(
         backend: BackendHandle,
         mut store: Store,
         store_error: Option<String>,
         charts: &[ChartSpec],
         always_open: bool,
+        setup: ConnectionSetup,
     ) -> Self {
         if let Err(e) = store.seed_default_watchlist() {
             tracing::warn!("cannot create the default watchlist: {e}");
         }
         let mut state = AppState::new(always_open);
         let start = layout::startup(&mut state, &store, charts, &backend);
-        CommandSink::send(&backend, Command::Connect(ConnectionConfig::default()));
+        CommandSink::send(&backend, Command::Connect(setup.config.clone()));
         let mut app = Self {
             backend,
             state,
@@ -79,6 +111,10 @@ impl TradingApp {
             save_as: String::new(),
             confirm: Confirm::default(),
             clean_layout: None,
+            backend_kind: setup.backend,
+            connection_form: ConnectionForm::from_config(&setup.config),
+            connection: setup.config,
+            connection_message: None,
         };
         app.mark_layout_clean();
         app.refresh_lists();
@@ -105,6 +141,46 @@ impl TradingApp {
     /// Name the layout is saved under on exit, if any.
     pub fn layout_name(&self) -> Option<&str> {
         self.layout_name.as_deref()
+    }
+
+    /// The backend behind the app.
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
+    }
+
+    /// Settings of the current (or last requested) connection.
+    pub fn connection_config(&self) -> &ConnectionConfig {
+        &self.connection
+    }
+
+    /// The connection menu's fields.
+    pub fn connection_form_mut(&mut self) -> &mut ConnectionForm {
+        &mut self.connection_form
+    }
+
+    /// "Connect" in the connection menu: checks the typed settings, saves them and (re)connects
+    /// with them. TWS only (the mock has nothing to configure).
+    pub fn connect_from_form(&mut self) -> Result<String, String> {
+        if self.backend_kind != BackendKind::Tws {
+            return Err("the mock backend has no connection settings".to_owned());
+        }
+        let config = self.connection_form.parse()?;
+        self.connection_form = ConnectionForm::from_config(&config);
+        let saved = connection::save_config(&self.store, &config);
+        self.connection = config.clone();
+        CommandSink::send(&self.backend, Command::Connect(config.clone()));
+        match saved {
+            Ok(()) => Ok(format!("Connecting to {}", config.address())),
+            Err(e) => {
+                tracing::warn!("{e}");
+                Ok(format!("Connecting to {} ({e})", config.address()))
+            }
+        }
+    }
+
+    /// "Disconnect": closes the TWS connection and stops retrying until Connect.
+    pub fn disconnect(&mut self) {
+        CommandSink::send(&self.backend, Command::Disconnect);
     }
 
     fn refresh_lists(&mut self) {
@@ -453,7 +529,101 @@ impl TradingApp {
             }
             ui.separator();
             self.layout_menu(ui);
+            if self.backend_kind == BackendKind::Tws {
+                ui.separator();
+                self.connection_menu(ui);
+            }
+            if let Some((text, color, tip)) = connection::account_badge(
+                self.backend_kind,
+                &self.connection,
+                self.state.trading_mode(),
+                self.state.connection(),
+            ) {
+                solid_badge(ui, text, color).on_hover_text(tip);
+            }
         });
+    }
+
+    fn connection_menu(&mut self, ui: &mut Ui) {
+        let (_, color) = connection_label(self.state.connection());
+        let title = RichText::new(format!("TWS {}", self.connection.address())).color(color);
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(title)
+            .config(config)
+            .ui(ui, |ui| {
+                ui.set_min_width(300.0);
+                let (text, color) = connection_label(self.state.connection());
+                ui.horizontal(|ui| {
+                    status_dot(ui, color);
+                    ui.label(text);
+                });
+                if let Some(e) = self.state.last_error() {
+                    ui.label(RichText::new(e).color(Color32::from_rgb(239, 83, 80)));
+                }
+                ui.separator();
+                let (host_max, number_max) = ConnectionForm::limits();
+                let mut enter = false;
+                egui::Grid::new("connection-form")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let form = &mut self.connection_form;
+                        for (label, value, max, width) in [
+                            ("Host", &mut form.host, host_max, 160.0),
+                            ("Port", &mut form.port, number_max, 70.0),
+                            ("Client id", &mut form.client_id, number_max, 70.0),
+                        ] {
+                            ui.label(label);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(value)
+                                    .desired_width(width)
+                                    .char_limit(max),
+                            );
+                            enter |=
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.end_row();
+                        }
+                    });
+                ui.label(
+                    RichText::new("Port 7497 = TWS paper, 7496 = TWS live")
+                        .weak()
+                        .small(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Connect").clicked() || enter {
+                        self.connection_message = Some(match self.connect_from_form() {
+                            Ok(m) => (m, false),
+                            Err(e) => (e, true),
+                        });
+                    }
+                    let active = !matches!(self.state.connection(), ConnectionState::Disconnected);
+                    if ui
+                        .add_enabled(active, egui::Button::new("Disconnect"))
+                        .clicked()
+                    {
+                        self.disconnect();
+                        self.connection_message = None;
+                    }
+                });
+                if let Some((msg, is_error)) = &self.connection_message {
+                    let color = if *is_error {
+                        Color32::from_rgb(239, 83, 80)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(RichText::new(msg).color(color));
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "Read-only: this app only requests market data and never places, \
+                         modifies or cancels orders. Enabling \"Read-Only API\" in TWS \
+                         (Global Configuration > API > Settings) is still recommended.",
+                    )
+                    .weak()
+                    .small(),
+                );
+            });
     }
 
     fn layout_menu(&mut self, ui: &mut Ui) {
@@ -604,6 +774,18 @@ impl TradingApp {
 /// the backend cannot overflow (a panic in debug builds).
 fn near_line_limit(l: LineUsage) -> bool {
     (l.used as u128) * 10 >= (l.limit as u128) * 9
+}
+
+/// A badge with a solid background (LIVE / PAPER), hard to overlook.
+fn solid_badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(color)
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(Color32::WHITE).strong())
+        })
+        .response
 }
 
 /// A small filled circle (the default fonts have no bullet glyph).

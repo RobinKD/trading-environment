@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 tenv-core.workspace = true
 tenv-mock.workspace = true
+tenv-ib.workspace = true
 tenv-charts.workspace = true
 tenv-store.workspace = true
 anyhow.workspace = true
