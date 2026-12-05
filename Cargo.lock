@@ -3056,6 +3056,7 @@ dependencies = [
  "egui",
  "egui_dock",
  "jiff",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

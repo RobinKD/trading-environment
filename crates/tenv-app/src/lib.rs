@@ -11,6 +11,7 @@ pub mod confirm;
 pub mod connection;
 pub mod layout;
 pub mod linking;
+pub mod logfile;
 pub mod panel;
 pub mod panel_ui;
 pub mod sink;

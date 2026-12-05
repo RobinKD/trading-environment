@@ -1,6 +1,5 @@
 //! `trading-environment` binary.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -108,7 +107,7 @@ fn init_logging(log_tws: Option<&Path>) -> anyhow::Result<()> {
         .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")));
     let file = match log_tws {
         Some(path) => {
-            let file = open_log(path)
+            let file = tenv_app::logfile::open_private_append(path)
                 .with_context(|| format!("cannot open the TWS log {}", path.display()))?;
             let targets = Targets::new()
                 .with_target("tenv_ib", LevelFilter::DEBUG)
@@ -127,15 +126,4 @@ fn init_logging(log_tws: Option<&Path>) -> anyhow::Result<()> {
         .with(file)
         .try_init()
         .map_err(|e| anyhow!("cannot set up logging: {e}"))
-}
-
-fn open_log(path: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
