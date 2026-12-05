@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use tenv_charts::{Chart, ChartType};
 use tenv_core::{
-    Command, ContractDescription, ContractRef, Event, HistoryDuration, HistoryRange,
-    HistoryRequest, MarketDataType, RequestId, SecType, SessionSchedule, Timeframe,
+    Command, ContractDescription, ContractDetails, ContractRef, Event, HistoryDuration,
+    HistoryRange, HistoryRequest, MarketDataType, RequestId, SecType, SessionSchedule, Timeframe,
 };
 
 use crate::linking::LinkGroup;
@@ -120,6 +120,9 @@ pub struct ChartPanel {
     link: LinkGroup,
     /// A symbol the user chose, waiting to be passed on to the panel's link group.
     symbol_change: Option<(ContractRef, String)>,
+    /// Contract details of the current contract (exchange sessions, min tick), once the backend
+    /// sent them.
+    details: Option<Arc<ContractDetails>>,
 }
 
 impl ChartPanel {
@@ -142,6 +145,7 @@ impl ChartPanel {
             status: PanelStatus::Idle,
             link: LinkGroup::None,
             symbol_change: None,
+            details: None,
         }
     }
 
@@ -171,6 +175,37 @@ impl ChartPanel {
 
     pub fn chart(&self) -> &Chart {
         &self.chart
+    }
+
+    /// Contract details of the current contract, if received.
+    pub fn details(&self) -> Option<&ContractDetails> {
+        self.details.as_deref()
+    }
+
+    /// Contract details arrived (for any contract): the panel takes them if they are for its
+    /// contract, switching the chart to the exchange's actual sessions and the contract's price
+    /// decimals without reloading.
+    pub fn apply_details(&mut self, details: &Arc<ContractDetails>) {
+        let Some(contract) = &self.contract else {
+            return;
+        };
+        if contract.key() != details.key() {
+            return;
+        }
+        if !self.always_open {
+            self.chart.set_schedule(details.schedule.clone());
+        }
+        self.chart.set_price_decimals(details.price_decimals());
+        self.details = Some(details.clone());
+    }
+
+    /// The session schedule for the current contract: from its details when known, else the
+    /// built-in default.
+    fn schedule(&self, contract: &ContractRef) -> Arc<SessionSchedule> {
+        match &self.details {
+            Some(d) if !self.always_open && d.key() == contract.key() => d.schedule.clone(),
+            _ => schedule_for(contract, self.always_open),
+        }
     }
 
     pub fn market_data_type(&self) -> Option<MarketDataType> {
@@ -222,6 +257,7 @@ impl ChartPanel {
     /// Sets the contract without requesting anything (restoring a layout); it loads on
     /// [`Self::on_connected`].
     pub fn restore_contract(&mut self, contract: ContractRef, description: &str) {
+        self.forget_details_unless(&contract);
         self.search.text = contract.display_name();
         self.description = description.to_owned();
         self.contract = Some(contract);
@@ -312,12 +348,24 @@ impl ChartPanel {
 
     /// Shows `contract` (from another panel, a link group or start-up). Not passed on.
     pub fn load(&mut self, contract: ContractRef, description: &str, sink: &dyn CommandSink) {
+        self.forget_details_unless(&contract);
         self.search.text = contract.display_name();
         self.search.open = false;
         self.search.resolve = false;
         self.description = description.to_owned();
         self.contract = Some(contract);
         self.reload(sink);
+    }
+
+    /// Drops the contract details unless they are for `contract`.
+    fn forget_details_unless(&mut self, contract: &ContractRef) {
+        if self
+            .details
+            .as_ref()
+            .is_some_and(|d| d.key() != contract.key())
+        {
+            self.details = None;
+        }
     }
 
     pub fn set_timeframe(&mut self, tf: Timeframe, sink: &dyn CommandSink) {
@@ -365,8 +413,10 @@ impl ChartPanel {
         let Some(contract) = self.contract.clone() else {
             return;
         };
+        let schedule = self.schedule(&contract);
+        self.chart.reset(self.timeframe, schedule);
         self.chart
-            .reset(self.timeframe, schedule_for(&contract, self.always_open));
+            .set_price_decimals(self.details.as_ref().and_then(|d| d.price_decimals()));
         self.chart.set_title(self.title());
         let history = sink.next_id();
         sink.send(Command::RequestHistory {
@@ -509,9 +559,11 @@ impl ChartPanel {
                     }
                 }
             }
+            Event::ContractDetails(d) => self.apply_details(&d),
             Event::Error { req_id: None, .. }
             | Event::Quote { .. }
             | Event::Connection(_)
+            | Event::TradingMode(_)
             | Event::LineUsage(_) => {}
         }
     }
@@ -937,5 +989,49 @@ mod tests {
         p.on_connected(&rec);
         let cmds = rec.take();
         assert_eq!(cmds.len(), 2, "{cmds:?}");
+    }
+
+    #[test]
+    fn contract_details_set_sessions_and_decimals() {
+        use jiff::civil::date;
+        use tenv_core::{DayOverride, SessionSchedule};
+        let rec = Recorder::default();
+        let mut p = loaded_panel(&rec);
+        let mut schedule = SessionSchedule::us_equities();
+        schedule.set_override(date(2026, 7, 3), DayOverride::Closed);
+        let details = Arc::new(ContractDetails {
+            contract: aapl(),
+            con_id: Some(265598),
+            long_name: "APPLE INC".into(),
+            min_tick: Some(0.01),
+            time_zone: "America/New_York".into(),
+            schedule: Arc::new(schedule),
+        });
+        // Details for another contract are ignored.
+        let other = Arc::new(ContractDetails {
+            contract: ContractRef::stock("MSFT", "NASDAQ"),
+            ..(*details).clone()
+        });
+        p.handle_event(Event::ContractDetails(other), &rec);
+        assert!(p.details().is_none());
+        p.handle_event(Event::ContractDetails(details.clone()), &rec);
+        assert_eq!(p.details(), Some(&*details));
+        assert!(Arc::ptr_eq(
+            p.chart().series().schedule(),
+            &details.schedule
+        ));
+        assert!(rec.take().is_empty(), "details never trigger requests");
+        // A reload keeps the known sessions; another symbol forgets them.
+        p.set_timeframe(Timeframe::Hour1, &rec);
+        assert!(Arc::ptr_eq(
+            p.chart().series().schedule(),
+            &details.schedule
+        ));
+        p.load(ContractRef::stock("MSFT", "NASDAQ"), "MICROSOFT", &rec);
+        assert!(p.details().is_none());
+        assert!(!Arc::ptr_eq(
+            p.chart().series().schedule(),
+            &details.schedule
+        ));
     }
 }

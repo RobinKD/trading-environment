@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use tenv_core::{BackendError, ConnectionState, ContractRef, Event, LineUsage, Timeframe};
+use tenv_core::{
+    BackendError, ConnectionState, ContractRef, Event, LineUsage, Timeframe, TradingMode,
+};
 use tenv_store::{Store, WatchlistId, WatchlistItem};
 
 use crate::confirm::{Confirmation, PendingAction};
@@ -24,6 +26,8 @@ pub const MAX_EVENTS_PER_FRAME: usize = 2_000;
 #[derive(Debug)]
 pub struct AppState {
     connection: ConnectionState,
+    /// Kind of account behind the connection, as last reported by the backend.
+    trading_mode: TradingMode,
     lines: Option<LineUsage>,
     panels: BTreeMap<PanelId, ChartPanel>,
     watchlists: BTreeMap<PanelId, WatchlistPanel>,
@@ -41,6 +45,7 @@ impl AppState {
     pub fn new(always_open: bool) -> Self {
         Self {
             connection: ConnectionState::Disconnected,
+            trading_mode: TradingMode::Unknown,
             lines: None,
             panels: BTreeMap::new(),
             watchlists: BTreeMap::new(),
@@ -58,6 +63,11 @@ impl AppState {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, ConnectionState::Connected { .. })
+    }
+
+    /// Kind of account behind the connection (`Unknown` until the backend reports it).
+    pub fn trading_mode(&self) -> TradingMode {
+        self.trading_mode
     }
 
     pub fn lines(&self) -> Option<LineUsage> {
@@ -479,6 +489,12 @@ impl AppState {
                     }
                     (ConnectionState::Connected { .. }, true) => {}
                     (_, true) => {
+                        if matches!(
+                            self.connection,
+                            ConnectionState::Disconnected | ConnectionState::Reconnecting { .. }
+                        ) {
+                            self.trading_mode = TradingMode::Unknown;
+                        }
                         for p in self.panels.values_mut() {
                             p.on_disconnected();
                         }
@@ -490,6 +506,12 @@ impl AppState {
                 }
             }
             Event::LineUsage(u) => self.lines = Some(u),
+            Event::TradingMode(m) => self.trading_mode = m,
+            Event::ContractDetails(d) => {
+                for p in self.panels.values_mut() {
+                    p.apply_details(&d);
+                }
+            }
             Event::Error {
                 req_id: None,
                 error,

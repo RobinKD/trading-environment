@@ -163,6 +163,16 @@ impl BarSeries {
         self.bars.iter().rev().take(512).any(|b| b.volume > 0.0)
     }
 
+    /// Replaces the session schedule (e.g. with the exchange's actual hours from contract
+    /// details) and recomputes the per-bar metadata. No-op if `schedule` is the same.
+    pub fn set_schedule(&mut self, schedule: Arc<SessionSchedule>) {
+        if Arc::ptr_eq(self.rth.schedule(), &schedule) || **self.rth.schedule() == *schedule {
+            return;
+        }
+        self.rth = RthClassifier::new(schedule);
+        self.rebuild_meta();
+    }
+
     /// Removes all bars.
     pub fn clear(&mut self) {
         self.bars.clear();
@@ -399,6 +409,24 @@ mod tests {
 
     fn stock_series(tf: Timeframe) -> BarSeries {
         BarSeries::new(tf, Arc::new(SessionSchedule::us_equities()))
+    }
+
+    #[test]
+    fn set_schedule_recomputes_rth_flags() {
+        let mut s = stock_series(Timeframe::Min5);
+        // 2026-03-05 (Thursday) 10:00 ET is regular hours by the template.
+        let t = ny(2026, 3, 5, 10, 0);
+        s.set_history(vec![bar(t, 10.0)]);
+        assert!(s.meta()[0].rth);
+        // The exchange reports the day as closed for regular trading (e.g. a holiday with only
+        // an extended session).
+        let mut sched = SessionSchedule::us_equities();
+        sched
+            .apply_ib_hours("20260305:0400-20260305:2000", "20260305:CLOSED")
+            .unwrap();
+        s.set_schedule(Arc::new(sched));
+        assert!(!s.meta()[0].rth);
+        assert_eq!(s.len(), 1);
     }
 
     #[test]

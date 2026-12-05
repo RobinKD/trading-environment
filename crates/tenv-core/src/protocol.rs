@@ -6,6 +6,7 @@
 //! can route them to the right panel.
 
 use std::fmt;
+use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp};
@@ -13,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::aggregate::BarUpdate;
 use crate::bar::Bar;
-use crate::contract::{ContractDescription, ContractRef};
+use crate::contract::{ContractDescription, ContractKey, ContractRef};
 use crate::market_data::MarketDataType;
 use crate::quote::Quote;
+use crate::session::SessionSchedule;
 use crate::timeframe::Timeframe;
 
 /// Identifier of a request or subscription, unique per backend handle.
@@ -41,9 +43,72 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".into(),
-            port: 7497,
+            port: PAPER_PORT,
             client_id: 1,
         }
+    }
+}
+
+/// TWS paper-trading API port.
+pub const PAPER_PORT: u16 = 7497;
+/// TWS live-trading API port.
+pub const LIVE_PORT: u16 = 7496;
+/// Longest accepted host name (DNS limit).
+pub const MAX_HOST_LEN: usize = 253;
+
+/// Why a [`ConnectionConfig`] is unusable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectionConfigError {
+    #[error("the host is empty")]
+    EmptyHost,
+    #[error("the host is too long (max {MAX_HOST_LEN} characters)")]
+    HostTooLong,
+    #[error("the host contains invalid characters")]
+    InvalidHost,
+    #[error("the port must be between 1 and 65535")]
+    InvalidPort,
+    #[error("the client id must not be negative")]
+    NegativeClientId,
+}
+
+impl ConnectionConfig {
+    /// Checks host, port and client id. Hosts are names or IP addresses (IPv6 without brackets).
+    pub fn validate(&self) -> Result<(), ConnectionConfigError> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err(ConnectionConfigError::EmptyHost);
+        }
+        if host.len() > MAX_HOST_LEN {
+            return Err(ConnectionConfigError::HostTooLong);
+        }
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+        {
+            return Err(ConnectionConfigError::InvalidHost);
+        }
+        if self.port == 0 {
+            return Err(ConnectionConfigError::InvalidPort);
+        }
+        if self.client_id < 0 {
+            return Err(ConnectionConfigError::NegativeClientId);
+        }
+        Ok(())
+    }
+
+    /// `host:port` for a socket connect (`[v6]:port` for IPv6 addresses).
+    pub fn address(&self) -> String {
+        let host = self.host.trim();
+        if host.contains(':') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    /// Whether the port is TWS's live-trading port.
+    pub fn is_live_port(&self) -> bool {
+        self.port == LIVE_PORT
     }
 }
 
@@ -68,6 +133,77 @@ pub enum ConnectionState {
     Reconnecting {
         attempt: u32,
     },
+    /// Connected to TWS, but TWS has lost its own connection to IB's servers (IB notices 1100 /
+    /// 2110). No market data flows; subscriptions are dropped and the backend reports
+    /// [`Connected`](Self::Connected) again once TWS is back online.
+    LinkLost {
+        server_version: i32,
+    },
+}
+
+/// The kind of account the backend is connected to, for the "LIVE" / "PAPER" badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TradingMode {
+    /// Paper-trading account (IB account ids starting with `D`).
+    Paper,
+    /// Live account: real money.
+    Live,
+    /// Not known (mock, or TWS reported no account).
+    #[default]
+    Unknown,
+}
+
+/// Contract details the backend sends with history (time zone, trading / regular hours, min
+/// tick), so charts get holiday-aware sessions and correct price decimals.
+///
+/// Sent as [`Event::ContractDetails`] before the [`Event::HistoricalBars`] of a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractDetails {
+    /// The contract as the UI asked for it (route by [`ContractRef::key`]).
+    pub contract: ContractRef,
+    /// IB contract id of the instrument the data comes from (for a continuous future: the
+    /// current front month), if known.
+    pub con_id: Option<i32>,
+    /// Human-readable name, e.g. `APPLE INC`.
+    pub long_name: String,
+    /// Minimum price increment, if known (finite and > 0).
+    pub min_tick: Option<f64>,
+    /// Exchange time zone (IANA name).
+    pub time_zone: String,
+    /// Sessions: the default template for the instrument with the exchange's actual trading and
+    /// regular hours (holidays, early closes) loaded for the days the backend knows.
+    pub schedule: Arc<SessionSchedule>,
+}
+
+/// Most price decimals derived from a min tick.
+pub const MAX_TICK_DECIMALS: usize = 8;
+
+impl ContractDetails {
+    /// The key panels route these details by.
+    pub fn key(&self) -> ContractKey {
+        self.contract.key()
+    }
+
+    /// Price decimals implied by the min tick (`0.25` -> 2, `0.1` -> 1, `0.005` -> 3), or
+    /// `None` without a usable min tick.
+    pub fn price_decimals(&self) -> Option<usize> {
+        self.min_tick.and_then(decimals_for_tick)
+    }
+}
+
+/// Number of decimals needed to show multiples of `tick` exactly (at most
+/// [`MAX_TICK_DECIMALS`]); `None` for non-finite or non-positive ticks.
+pub fn decimals_for_tick(tick: f64) -> Option<usize> {
+    if !(tick.is_finite() && tick > 0.0) {
+        return None;
+    }
+    (0..=MAX_TICK_DECIMALS)
+        .find(|&d| {
+            let scaled = tick * 10f64.powi(d as i32);
+            let rounded = scaled.round();
+            rounded >= 1.0 && (scaled - rounded).abs() <= 1e-6 * scaled
+        })
+        .or(Some(MAX_TICK_DECIMALS))
 }
 
 /// A history length, mapping 1:1 onto IB duration strings (`"60 S"`, `"5 D"`, `"2 W"`, `"6 M"`,
@@ -262,6 +398,12 @@ pub enum Event {
         market_data_type: MarketDataType,
     },
     LineUsage(LineUsage),
+    /// Contract details (sessions, min tick) for a contract the UI asked about; sent before the
+    /// history of that contract. Not tied to one request: every panel showing the contract can
+    /// use them.
+    ContractDetails(Arc<ContractDetails>),
+    /// The kind of account behind the connection (sent after [`ConnectionState::Connected`]).
+    TradingMode(TradingMode),
     Error {
         req_id: Option<RequestId>,
         error: BackendError,
@@ -288,7 +430,10 @@ impl Event {
             | Event::Quote { req_id, .. }
             | Event::MarketDataType { req_id, .. } => Some(*req_id),
             Event::Error { req_id, .. } => *req_id,
-            Event::Connection(_) | Event::LineUsage(_) => None,
+            Event::Connection(_)
+            | Event::LineUsage(_)
+            | Event::ContractDetails(_)
+            | Event::TradingMode(_) => None,
         }
     }
 }
@@ -322,6 +467,79 @@ mod tests {
         assert_eq!(HistoryDuration::Years(1).before(end), utc(2025, 3, 31, 12));
         assert_eq!(HistoryDuration::Days(2).before(end), utc(2026, 3, 29, 12));
         assert_eq!(HistoryDuration::Years(u32::MAX).before(end), Timestamp::MIN);
+    }
+
+    #[test]
+    fn connection_config_validation_and_address() {
+        let ok = ConnectionConfig::default();
+        assert_eq!(ok.validate(), Ok(()));
+        assert_eq!(ok.address(), "127.0.0.1:7497");
+        assert!(!ok.is_live_port());
+        let c = |host: &str, port: u16, client_id: i32| ConnectionConfig {
+            host: host.into(),
+            port,
+            client_id,
+        };
+        assert_eq!(
+            c("", 7497, 1).validate(),
+            Err(ConnectionConfigError::EmptyHost)
+        );
+        assert_eq!(
+            c("  ", 7497, 1).validate(),
+            Err(ConnectionConfigError::EmptyHost)
+        );
+        assert_eq!(
+            c(&"a".repeat(MAX_HOST_LEN + 1), 7497, 1).validate(),
+            Err(ConnectionConfigError::HostTooLong)
+        );
+        assert_eq!(
+            c("host name", 7497, 1).validate(),
+            Err(ConnectionConfigError::InvalidHost)
+        );
+        assert_eq!(
+            c("tws/../x", 7497, 1).validate(),
+            Err(ConnectionConfigError::InvalidHost)
+        );
+        assert_eq!(
+            c("tws", 0, 1).validate(),
+            Err(ConnectionConfigError::InvalidPort)
+        );
+        assert_eq!(
+            c("tws", 7497, -1).validate(),
+            Err(ConnectionConfigError::NegativeClientId)
+        );
+        assert_eq!(c("::1", 7496, 0).address(), "[::1]:7496");
+        assert!(c("::1", 7496, 0).is_live_port());
+        assert_eq!(c(" gw.local ", 4002, 7).address(), "gw.local:4002");
+    }
+
+    #[test]
+    fn tick_decimals() {
+        assert_eq!(decimals_for_tick(0.25), Some(2));
+        assert_eq!(decimals_for_tick(0.1), Some(1));
+        assert_eq!(decimals_for_tick(0.01), Some(2));
+        assert_eq!(decimals_for_tick(0.005), Some(3));
+        assert_eq!(decimals_for_tick(0.0001), Some(4));
+        assert_eq!(decimals_for_tick(1.0), Some(0));
+        assert_eq!(decimals_for_tick(5.0), Some(0));
+        assert_eq!(decimals_for_tick(0.03125), Some(5));
+        assert_eq!(decimals_for_tick(1e-12), Some(MAX_TICK_DECIMALS));
+        assert_eq!(decimals_for_tick(0.0), None);
+        assert_eq!(decimals_for_tick(-0.25), None);
+        assert_eq!(decimals_for_tick(f64::NAN), None);
+        let d = ContractDetails {
+            contract: crate::ContractRef::stock("AAPL", "NASDAQ"),
+            con_id: Some(265598),
+            long_name: "APPLE INC".into(),
+            min_tick: Some(0.01),
+            time_zone: "America/New_York".into(),
+            schedule: Arc::new(SessionSchedule::us_equities()),
+        };
+        assert_eq!(d.price_decimals(), Some(2));
+        assert_eq!(d.key(), crate::ContractRef::stock("AAPL", "NASDAQ").key());
+        let ev = Event::ContractDetails(Arc::new(d));
+        assert_eq!(ev.req_id(), None);
+        assert!(!ev.is_coalescable());
     }
 
     #[test]

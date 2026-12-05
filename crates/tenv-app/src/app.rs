@@ -630,6 +630,10 @@ fn connection_label(state: &ConnectionState) -> (String, Color32) {
         ConnectionState::Reconnecting { attempt } => {
             (format!("Reconnecting (attempt {attempt})…"), AMBER)
         }
+        ConnectionState::LinkLost { .. } => (
+            "TWS connected, but TWS lost its connection to IB".into(),
+            AMBER,
+        ),
     }
 }
 

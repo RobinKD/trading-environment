@@ -31,8 +31,9 @@ pub use bar::Bar;
 pub use contract::{ContractDescription, ContractError, ContractKey, ContractRef, SecType};
 pub use market_data::MarketDataType;
 pub use protocol::{
-    BackendError, BackendKind, Command, ConnectionConfig, ConnectionState, Event, HistoryDuration,
-    HistoryRange, HistoryRequest, LineUsage, RequestId,
+    decimals_for_tick, BackendError, BackendKind, Command, ConnectionConfig, ConnectionConfigError,
+    ConnectionState, ContractDetails, Event, HistoryDuration, HistoryRange, HistoryRequest,
+    LineUsage, RequestId, TradingMode, LIVE_PORT, PAPER_PORT,
 };
 pub use quote::Quote;
 pub use session::{

@@ -583,6 +583,8 @@ impl WatchlistPanel {
             | Event::HistoricalBars { .. }
             | Event::Bars { .. }
             | Event::Connection(_)
+            | Event::ContractDetails(_)
+            | Event::TradingMode(_)
             | Event::LineUsage(_) => {}
         }
     }

@@ -1111,3 +1111,37 @@ async fn long_bar_history_is_unchanged() {
     ];
     assert_eq!(got, expected, "{got:#?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn history_is_preceded_by_contract_details() {
+    let (mut h, _task) = start(config(tuesday_10am()));
+    connect(&mut h).await;
+    let req_id = h.next_request_id();
+    let request = hist(
+        ContractRef::continuous_future("ES", "CME"),
+        Timeframe::Hour1,
+        HistoryRange::EndDuration {
+            end: None,
+            duration: HistoryDuration::Days(2),
+        },
+    );
+    h.send(Command::RequestHistory { req_id, request }).unwrap();
+    let mut details = None;
+    let ev = expect(&mut h, |e| {
+        if let Event::ContractDetails(d) = e {
+            details = Some(d.clone());
+        }
+        e.req_id() == Some(req_id)
+    })
+    .await;
+    assert!(matches!(ev, Event::HistoricalBars { .. }), "{ev:?}");
+    let d = details.expect("contract details sent before the bars");
+    assert_eq!(d.key(), ContractRef::continuous_future("ES", "CME").key());
+    assert_eq!(d.time_zone, "America/Chicago");
+    assert_eq!(d.min_tick, Some(0.25));
+    assert_eq!(d.price_decimals(), Some(2));
+    assert_eq!(
+        d.schedule.name(),
+        tenv_core::SessionSchedule::cme_equity_futures().name()
+    );
+}

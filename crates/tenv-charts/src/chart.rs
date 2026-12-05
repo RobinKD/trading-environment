@@ -107,6 +107,12 @@ impl Chart {
         self.notify_layers();
     }
 
+    /// Replaces the session schedule without dropping bars (contract details arrived with the
+    /// exchange's actual hours).
+    pub fn set_schedule(&mut self, schedule: Arc<SessionSchedule>) {
+        self.series.set_schedule(schedule);
+    }
+
     /// Initial history (replaces the bars, keeping newer live bars).
     pub fn set_history(&mut self, bars: Vec<Bar>) {
         let was_empty = self.series.is_empty();

@@ -9,9 +9,9 @@ use jiff::{SignedDuration, Timestamp};
 use tenv_core::time::{floor_second, floor_to};
 use tenv_core::{
     bucket_for, resample, Acquire, BackendContext, BackendError, BackendKind, Bar, BarAggregator,
-    BarUpdate, Command, ConnectionState, ContractRef, DataKind, Event, EventSink, HistoryRange,
-    HistoryRequest, LineKey, MarketDataBackend, MarketDataType, Quote, Release, RequestId,
-    SessionMode, SessionSchedule, SubscriptionError, SubscriptionRegistry, Timeframe,
+    BarUpdate, Command, ConnectionState, ContractDetails, ContractRef, DataKind, Event, EventSink,
+    HistoryRange, HistoryRequest, LineKey, MarketDataBackend, MarketDataType, Quote, Release,
+    RequestId, SessionMode, SessionSchedule, SubscriptionError, SubscriptionRegistry, Timeframe,
     DEFAULT_LINE_LIMIT,
 };
 
@@ -324,16 +324,22 @@ impl Engine {
                 }
                 let now = self.clock.now();
                 match self.history(&request, now) {
-                    Ok((bars, start, end)) => self.respond_later(
-                        req_id,
-                        Event::HistoricalBars {
+                    Ok((bars, start, end)) => {
+                        // Like TWS: the contract's details (sessions, min tick) come first.
+                        let mut out: Vec<Event> =
+                            self.details(&request.contract).into_iter().collect();
+                        out.extend(self.respond_later(
                             req_id,
-                            timeframe: request.timeframe,
-                            bars,
-                            start,
-                            end,
-                        },
-                    ),
+                            Event::HistoricalBars {
+                                req_id,
+                                timeframe: request.timeframe,
+                                bars,
+                                start,
+                                end,
+                            },
+                        ));
+                        out
+                    }
                     Err(e) => Self::error(Some(req_id), e),
                 }
             }
@@ -353,6 +359,24 @@ impl Engine {
             Command::UnsubscribeQuotes { req_id } => self.unsubscribe(req_id, DataKind::Quotes),
             Command::UnsubscribeBars { req_id } => self.unsubscribe(req_id, DataKind::RealTimeBars),
         }
+    }
+
+    /// [`Event::ContractDetails`] for `contract`, as the TWS backend sends them with history.
+    fn details(&self, contract: &ContractRef) -> Option<Event> {
+        let inst = self.instrument(self.universe.resolve(contract)?)?;
+        Some(Event::ContractDetails(Arc::new(ContractDetails {
+            contract: contract.clone(),
+            con_id: inst.contract.con_id,
+            long_name: inst.description.clone(),
+            min_tick: Some(inst.tick_size),
+            time_zone: inst
+                .schedule
+                .timezone()
+                .iana_name()
+                .unwrap_or("UTC")
+                .to_owned(),
+            schedule: inst.schedule.clone(),
+        })))
     }
 
     fn instrument(&self, idx: usize) -> Option<&Instrument> {
