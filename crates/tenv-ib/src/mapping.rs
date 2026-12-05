@@ -18,6 +18,8 @@ use crate::api::{RawDetails, SymbolMatch};
 pub const MAX_SEARCH_RESULTS: usize = 25;
 /// Longest accepted search pattern.
 pub const MAX_PATTERN_LEN: usize = 32;
+/// Most characters kept of a contract name or description from TWS.
+pub const MAX_NAME_CHARS: usize = 120;
 
 /// Exchanges whose IB index entries stand for a futures product (ES on CME, CL on NYMEX, ...):
 /// the search offers their continuous future instead of the index.
@@ -113,7 +115,13 @@ pub fn search_results(matches: &[SymbolMatch]) -> (Vec<ContractDescription>, Vec
         if let Some(id) = contract.con_id {
             trusted.push(id);
         }
-        let description = non_empty(&m.description).unwrap_or_else(|| m.symbol.trim().to_owned());
+        // Bounded like `long_name`: the description is kept with the chart and stored in layouts
+        // and watchlists.
+        let description: String = non_empty(&m.description)
+            .unwrap_or_else(|| m.symbol.trim().to_owned())
+            .chars()
+            .take(MAX_NAME_CHARS)
+            .collect();
         out.push(ContractDescription {
             contract,
             description,
@@ -272,7 +280,7 @@ pub fn contract_details(request: &ContractRef, raw: &RawDetails) -> ContractDeta
         .iana_name()
         .map(str::to_owned)
         .unwrap_or_default();
-    let long_name: String = raw.long_name.trim().chars().take(120).collect();
+    let long_name: String = raw.long_name.trim().chars().take(MAX_NAME_CHARS).collect();
     ContractDetails {
         contract: request.clone(),
         con_id: (raw.con_id > 0).then_some(raw.con_id),
@@ -347,6 +355,16 @@ mod tests {
         assert_eq!(sanitize_pattern("a;b"), None);
         assert_eq!(sanitize_pattern("ä"), None);
         assert_eq!(sanitize_pattern(&"A".repeat(33)), None);
+    }
+
+    #[test]
+    fn search_descriptions_are_bounded() {
+        let long = SymbolMatch {
+            description: "Ä".repeat(1_000_000),
+            ..m("STK", "AAPL", "", "NASDAQ", &[])
+        };
+        let (out, _) = search_results(&[long]);
+        assert_eq!(out[0].description.chars().count(), MAX_NAME_CHARS);
     }
 
     #[test]
