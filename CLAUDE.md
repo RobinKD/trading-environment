@@ -9,7 +9,7 @@ The owner runs it on **Linux with TWS** (paper port 7497, live 7496). Crates use
 | Topic | Decision |
 |---|---|
 | Language | 100% Rust, including the TWS connection |
-| TWS client | `ibapi` crate (native Rust TWS API, async/Tokio), **5.x** line (owner's TWS is 10.30+). Check the pinned release's minimum TWS server version on docs.rs |
+| TWS client | `ibapi` crate (native Rust TWS API, async/Tokio), **6.1.0** (owner's choice over 5.8.0; owner's TWS is 10.53). ibapi 5.x/6.x require TWS server version 213+ (protobuf); check it on connect |
 | UI | `eframe`/`egui` + `egui_dock` for dockable, tabbed, multi-panel layouts |
 | Charts | In-house chart engine on egui's painter (the young `egui-charts` crate may be evaluated as a shortcut, but don't depend on it without asking) |
 | Storage | Local SQLite (`rusqlite`, bundled): bar cache, watchlists, layouts, journal |
@@ -50,7 +50,7 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Connection defaults | 127.0.0.1, port 7497 (paper), client id 1; remembered in settings; auto-connect at startup unless `--mock` |
 | Read-only app | The app never places, modifies or cancels orders. Connecting to the live port (7496) is allowed and shows a red "LIVE" badge; recommend TWS's "Read-Only API" setting |
 | Line budget | Only visible watchlist rows hold a quote line; charts take priority over watchlist rows; rows without a line show "—" with a tooltip. The limit is a setting (default 100); when IB refuses a request for exceeding the limit, lower the effective limit to the number of lines actually held |
-| Contract month choice | The highest-volume month is chosen only when the current contract expires or none is set; otherwise the chosen month is kept. The user can always pick another month |
+| Contract month choice | The highest-volume month is chosen only when the current contract expires or none is set; otherwise the chosen month is kept. The user can always pick any other listed contract month, in the watchlist and in charts |
 | Owner's market data | Only US stocks/ETFs are expected to be real-time; futures and indices are expected to fall back to delayed |
 | TWS testing | Each part comes with a checklist to run against paper TWS; a `--log-tws` option writes a log the owner can send back |
 
@@ -59,7 +59,7 @@ Increment plan for M1 (each through the full multi-agent workflow):
 1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
 2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps: **done**. Nix flake dev environment (`flake.nix`, `tenv-run` runner, README): **done**.
 3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking + confirmation popups: **done** (bar cache API built and tested; wired into history requests in increment 4).
-4. tenv-ib (ibapi 5.x): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
+4. tenv-ib (ibapi 6.1.0): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
 5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line). Also from the 2b answers: shade only bars entirely outside RTH, fix the crosshair label and zoom-out issues, add a 10s timeframe as the smallest.
 
 To verify on the owner's machine with TWS (increment 4): how IB stamps `1 W` / `1 M` bars around holidays (e.g. Presidents' Day); whether real-time bars count against the line limit; CME regular-hours times once `tradingHours`/`liquidHours` are loaded.
