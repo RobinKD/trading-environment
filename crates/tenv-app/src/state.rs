@@ -491,8 +491,12 @@ impl AppState {
                     (_, true) => {
                         if matches!(
                             self.connection,
-                            ConnectionState::Disconnected | ConnectionState::Reconnecting { .. }
+                            ConnectionState::Disconnected
+                                | ConnectionState::Connecting
+                                | ConnectionState::Reconnecting { .. }
                         ) {
+                            // A new session (possibly another TWS or port) reports its own
+                            // accounts; until then the badge falls back to the port.
                             self.trading_mode = TradingMode::Unknown;
                         }
                         for p in self.panels.values_mut() {

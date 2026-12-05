@@ -115,9 +115,10 @@ impl ConnectionForm {
     }
 }
 
-/// The account badge: `LIVE` (red) when TWS reports a live account or the port is TWS's live
-/// port, `PAPER` for a paper account or any other port; nothing for the mock or before the
-/// first TWS connection.
+/// The account badge (owner decision): once TWS has reported its accounts, they decide —
+/// `PAPER` when every account is a paper account, `LIVE` (red) otherwise. Before that, the
+/// port decides conservatively: TWS's live port 7496 shows `LIVE`, any other `PAPER`. Nothing
+/// for the mock.
 pub fn account_badge(
     backend: BackendKind,
     config: &ConnectionConfig,
@@ -129,11 +130,20 @@ pub fn account_badge(
     if backend == BackendKind::Mock {
         return None;
     }
-    let live = mode == TradingMode::Live || config.is_live_port();
+    let live = match mode {
+        TradingMode::Live => true,
+        TradingMode::Paper => false,
+        TradingMode::Unknown => config.is_live_port(),
+    };
     let reason = match (mode, config.is_live_port()) {
         (TradingMode::Live, _) => "TWS reports a live (real-money) account.",
-        (_, true) => "Port 7496 is TWS's live-trading port.",
-        (TradingMode::Paper, _) => "TWS reports a paper-trading account.",
+        (TradingMode::Paper, true) => {
+            "TWS reports only paper-trading accounts (on the live port 7496)."
+        }
+        (TradingMode::Paper, false) => "TWS reports a paper-trading account.",
+        (TradingMode::Unknown, true) => {
+            "Port 7496 is TWS's live-trading port (accounts not reported yet)."
+        }
         (TradingMode::Unknown, false) => {
             if matches!(state, ConnectionState::Connected { .. }) {
                 "The port is not TWS's live port; TWS reported no live account."
@@ -229,7 +239,9 @@ mod tests {
         assert_eq!(badge(&paper, TradingMode::Live), Some("LIVE"));
         assert_eq!(badge(&live, TradingMode::Unknown), Some("LIVE"));
         // The live port is flagged even for a paper account behind it.
-        assert_eq!(badge(&live, TradingMode::Paper), Some("LIVE"));
+        // The accounts decide once known: a paper account behind 7496 is PAPER.
+        assert_eq!(badge(&live, TradingMode::Paper), Some("PAPER"));
+        assert_eq!(badge(&live, TradingMode::Live), Some("LIVE"));
         assert!(account_badge(BackendKind::Mock, &live, TradingMode::Live, &up).is_none());
         let (_, _, tip) = account_badge(BackendKind::Tws, &paper, TradingMode::Paper, &up).unwrap();
         assert!(tip.contains("Read-Only API"));

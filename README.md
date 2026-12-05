@@ -180,8 +180,9 @@ version 213+); older versions are refused with a message.
   change host, port and client id: **Connect** saves them (used at the next start) and
   reconnects; **Disconnect** stops until you press Connect again. Command-line options override
   the saved settings for one session without saving them.
-- The badge next to it is a red **LIVE** when the port is 7496 or TWS reports a live account,
-  **PAPER** otherwise.
+- The badge next to it follows the accounts TWS reports once connected: **PAPER** when every
+  account is a paper account (ids starting with `D`), a red **LIVE** otherwise. Until TWS has
+  reported its accounts, port 7496 shows **LIVE** and any other port **PAPER**.
 - When TWS loses its own connection to IB's servers, the status bar says so and the data
   pauses; charts and watchlists resubscribe when TWS is back.
 - Market data: the app asks TWS for real-time data where your account has it and delayed data
@@ -212,7 +213,7 @@ Please check on your machine, with TWS (paper first):
    indices) show values with the Delayed badge rather than nothing.
 5. Restart TWS while the app runs: the app reconnects and the charts/watchlist come back.
 6. "Lines n/100" in the status bar matches the open charts plus watchlist rows.
-7. Port 7496 (live TWS, or `--port 7496`): the badge is a red LIVE.
+7. Port 7496 (live TWS, or `--port 7496`): the badge is a red LIVE (a paper account behind port 7496 shows PAPER once connected).
 8. `--log-tws /tmp/tws.log`: the file has no account numbers in clear.
 
 Still to verify with TWS (open questions): how IB stamps `1 W` / `1 M` bars around holidays (e.g.

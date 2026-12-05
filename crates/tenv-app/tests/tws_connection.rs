@@ -157,4 +157,20 @@ fn trading_mode_and_link_state_reach_the_ui() {
     );
     app.drain_events();
     assert_eq!(app.state().trading_mode(), TradingMode::Unknown);
+
+    // Reconnecting with other settings (e.g. from a paper TWS to port 7496) forgets the paper
+    // mode too, so the badge cannot show PAPER for the new session before it reports accounts.
+    let up = ConnectionState::Connected {
+        server_version: 213,
+        backend: BackendKind::Tws,
+    };
+    for ev in [
+        Event::Connection(up),
+        Event::TradingMode(TradingMode::Paper),
+        Event::Connection(ConnectionState::Connecting),
+    ] {
+        emit(&ctx, ev);
+    }
+    app.drain_events();
+    assert_eq!(app.state().trading_mode(), TradingMode::Unknown);
 }
