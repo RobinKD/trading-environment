@@ -169,7 +169,7 @@ Steps:
 7. **Push.** After approval, commit to `claude/dev`, push, and offer to open a pull request from `claude/dev` to `main`.
 
 ## Working rules
-- **Usage limits:** pause work when any usage limit (5-hour or 7-day) is close to 80%. Check it before launching agents and between workflow steps (in cloud sessions: `list_events` with kinds `rate_limit_event` on the current session shows utilization and `resetsAt`). When pausing, stop running agents, tell the owner, and schedule a resume just after the reset.
+- **Usage limits:** pause work when the 5-hour limit is close to 80% or the 7-day limit is close to 95% (owner decision). Check it before launching agents and between workflow steps (in cloud sessions: `list_events` with kinds `rate_limit_event` on the current session shows utilization and `resetsAt`). When pausing, stop running agents, tell the owner, and schedule a resume just after the reset.
 - Work milestone by milestone, in small, reviewable commits. Check in with the owner before changing an agreed decision above.
 - Before calling a task done: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - The cloud environment can't reach TWS or show a window: test logic with unit tests (indicators against known reference values, bar aggregation, pacing queue, trade grouping) and run the app against `tenv-mock`. Tell the owner what they need to verify on their own machine with TWS.
