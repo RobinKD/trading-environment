@@ -3099,6 +3099,7 @@ dependencies = [
 name = "tenv-ib"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "futures",
  "ibapi",
  "jiff",
