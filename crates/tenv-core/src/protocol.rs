@@ -53,6 +53,8 @@ impl Default for ConnectionConfig {
 pub const PAPER_PORT: u16 = 7497;
 /// TWS live-trading API port.
 pub const LIVE_PORT: u16 = 7496;
+/// IB Gateway live-trading API port (treated as live too, conservatively).
+pub const GATEWAY_LIVE_PORT: u16 = 4001;
 /// Longest accepted host name (DNS limit).
 pub const MAX_HOST_LEN: usize = 253;
 
@@ -106,9 +108,9 @@ impl ConnectionConfig {
         }
     }
 
-    /// Whether the port is TWS's live-trading port.
+    /// Whether the port is a live-trading port: TWS's 7496 or IB Gateway's 4001.
     pub fn is_live_port(&self) -> bool {
-        self.port == LIVE_PORT
+        self.port == LIVE_PORT || self.port == GATEWAY_LIVE_PORT
     }
 }
 

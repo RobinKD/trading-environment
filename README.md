@@ -182,7 +182,8 @@ version 213+); older versions are refused with a message.
   the saved settings for one session without saving them.
 - The badge next to it follows the accounts TWS reports once connected: **PAPER** when every
   account is a paper account (ids starting with `D`), a red **LIVE** otherwise. Until TWS has
-  reported its accounts, port 7496 shows **LIVE** and any other port **PAPER**.
+  reported its accounts, the live ports (7496 TWS, 4001 IB Gateway) show **LIVE** and any other
+  port **PAPER**.
 - When TWS loses its own connection to IB's servers, the status bar says so and the data
   pauses; charts and watchlists resubscribe when TWS is back.
 - Market data: the app asks TWS for real-time data where your account has it and delayed data

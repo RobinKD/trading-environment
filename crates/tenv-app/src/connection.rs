@@ -138,11 +138,11 @@ pub fn account_badge(
     let reason = match (mode, config.is_live_port()) {
         (TradingMode::Live, _) => "TWS reports a live (real-money) account.",
         (TradingMode::Paper, true) => {
-            "TWS reports only paper-trading accounts (on the live port 7496)."
+            "TWS reports only paper-trading accounts (on a live port)."
         }
         (TradingMode::Paper, false) => "TWS reports a paper-trading account.",
         (TradingMode::Unknown, true) => {
-            "Port 7496 is TWS's live-trading port (accounts not reported yet)."
+            "The port is a live-trading port (7496 TWS / 4001 IB Gateway); accounts not reported yet."
         }
         (TradingMode::Unknown, false) => {
             if matches!(state, ConnectionState::Connected { .. }) {
@@ -242,6 +242,12 @@ mod tests {
         // The accounts decide once known: a paper account behind 7496 is PAPER.
         assert_eq!(badge(&live, TradingMode::Paper), Some("PAPER"));
         assert_eq!(badge(&live, TradingMode::Live), Some("LIVE"));
+        let gateway_live = ConnectionConfig {
+            port: 4001,
+            ..ConnectionConfig::default()
+        };
+        assert_eq!(badge(&gateway_live, TradingMode::Unknown), Some("LIVE"));
+        assert_eq!(badge(&gateway_live, TradingMode::Paper), Some("PAPER"));
         assert!(account_badge(BackendKind::Mock, &live, TradingMode::Live, &up).is_none());
         let (_, _, tip) = account_badge(BackendKind::Tws, &paper, TradingMode::Paper, &up).unwrap();
         assert!(tip.contains("Read-Only API"));
