@@ -40,9 +40,10 @@ Decisions taken during the work, binding like the table above. Add new ones here
 | Layout saving | Saved on app exit and on explicit Save / Save as; saved layouts can be loaded (and deleted); startup reopens the last one |
 | Symbol linking | TradingView-style: 5 colour groups + unlinked. A chart's symbol change follows to its group (timeframe stays per chart); a watchlist click loads into its group's charts, or into the last focused chart when the watchlist is unlinked |
 | Default watchlist | Seeded on first start, one list with theme sections: Market, Tech, Energy, Healthcare, Financials, Consumer staples, Crypto (ETF/stock proxies), Futures (continuous) |
-| Destructive actions | Anything that deletes or would overwrite/discard changes (watchlist rows/sections/lists, layouts, loading a layout over unsaved changes, Save as onto an existing name) asks for confirmation in a popup. Closing a panel tab does not ask. The unsaved-changes popup offers "Save, then load", "Discard and load" and Cancel |
+| Destructive actions | Anything that deletes or would overwrite/discard changes (watchlist rows/sections/lists, layouts, loading a layout over unsaved changes, Save as onto an existing name) asks for confirmation in a popup. Closing a panel tab does not ask. The unsaved-changes popup offers "Save, then load" (Enter default), "Discard and load" and Cancel; when re-loading the open layout, Enter defaults to "Discard and reload". Confirm buttons arm after 0.5 s |
 | Unsaved layout changes | Only structural/settings changes count (panels, splits, timeframes, RTH, chart types, link colours, watchlist list and sort); chart symbol changes do not |
-| `--chart` sessions | Not saved on exit (they never overwrite the saved layout) |
+| `--chart` sessions | Not saved on exit (they never overwrite the saved layout). They show the watchlist on the left; the first `--chart` chart joins the watchlist's red group |
+| Default layout | Watchlist left (25%), AAPL 5m (red group) stacked above SPY 1D (unlinked) |
 | Unlinked watchlist click | With no recently used chart, opens a new 1D chart |
 | Futures contract month | The user can pick the contract month (watchlist and chart); the suggested default is the month with the highest traded volume (increment 4, needs TWS contract details/volume). No Bitcoin futures in the default watchlist |
 
@@ -50,20 +51,21 @@ Decisions taken during the work, binding like the table above. Add new ones here
 Increment plan for M1 (each through the full multi-agent workflow):
 1. Foundation: workspace, tenv-core, tenv-mock, tenv-indicators. **Done.**
 2. 2a jiff migration + weekly stamps: **done**. 2b chart engine + app shell on `--mock` (tenv-charts, tenv-app): **done**. 2c data-driven day/week/month stamps: **done**. Nix flake dev environment (`flake.nix`, `tenv-run` runner, README): **done**.
-3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking.
+3. tenv-store (SQLite bar cache, watchlists, layouts) + watchlist panel + symbol linking + confirmation popups: **done** (bar cache API built and tested; wired into history requests in increment 4).
 4. tenv-ib (ibapi 5.x): connection panel, reconnect, server-version check, pacing queue, scroll-back, contract search, line usage.
 5. Indicator overlays/sub-panes with editable params/colours, extended-hours shading polish, drawings (horizontal line, trend line). Also from the 2b answers: shade only bars entirely outside RTH, fix the crosshair label and zoom-out issues, add a 10s timeframe as the smallest.
 
 To verify on the owner's machine with TWS (increment 4): how IB stamps `1 W` / `1 M` bars around holidays (e.g. Presidents' Day); whether real-time bars count against the line limit; CME regular-hours times once `tradingHours`/`liquidHours` are loaded.
 
 Open follow-ups (carry into the increments named):
-- Increment 3: validate `SessionSchedule` on deserialize (`serde(try_from)`) before tenv-store persists schedules; bound the `provisional` tick map when ticks arrive without base bars.
-- Increment 4: reject far-future live bars in tenv-ib; put contract details into the protocol; mock weekly `EndDuration` history starting on a weekend returns one bar fewer (Saturday–Friday weeks), which matters for the cache and pacing.
+- Increment 4: wire the tenv-store bar cache into history requests (never with `--mock`); enforce a quote-line budget against the 100-line limit (watchlists can request more); map CONTFUT watchlist rows to a contract month (user-selectable, default = highest volume); reject far-future live bars in tenv-ib; put contract details into the protocol; mock weekly `EndDuration` history starting on a weekend returns one bar fewer (Saturday–Friday weeks), which matters for the cache and pacing.
 - M4 (links): clear `LD_LIBRARY_PATH` and the Mesa/EGL variables when spawning the browser, so the Nix fallback doesn't leak into it.
 - Optional: pin nixGL to a commit in the README; consider `resolver.feature-unification = "workspace"` to avoid dependency rebuilds when alternating `-p tenv-app` and `--workspace` builds; `paste` (via egui_dock) is unmaintained, build-time only.
 - An IB override opening before the template trading-day start (e.g. CME 16:30 instead of 17:00 CT) counts toward the previous trading date; the owner chose to leave it.
 
-Session setup: a fresh cloud container needs the eframe system libraries and Xvfb (see README) and `cargo install --locked cargo-audit`.
+Session setup: a fresh cloud container needs the eframe system libraries and Xvfb (see README) and `cargo install --locked cargo-audit`. Agent worktrees each build their own `target/` (several GB): remove finished worktrees to avoid filling the disk.
+
+To verify on the owner's machine (increment 3): watchlist Delete key after clicking into the panel; the 0.5 s arming and Enter in confirmation popups; clicking into Layout > Save as.
 
 ## Workspace layout
 
